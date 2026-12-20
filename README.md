@@ -2,6 +2,25 @@
 
 Programska oprema za magistrsko delo: kalibracija kamere, zaznavanje položaja $(X, Y)$, dimenzij $(L, W)$ in orientacije ($\theta$) tablet ter kapsul na podlagi strojnega vida ter komunikacija z robotom Universal Robots UR3e.
 
+## Kazalo vsebine
+- [Ciljna strojna oprema](#ciljna-strojna-oprema) — vrstica 24
+- [Struktura projekta](#struktura-projekta) — vrstica 32
+- [Namestitev (prvi zagon)](#namestitev-prvi-zagon) — vrstica 51
+- [Delovni potek z DroidCam Client (USB)](#delovni-potek-z-droidcam-client-usb) — vrstica 71
+  - [1. Predogled slike in nastavitev ročnega fokusa](#1-predogled-slike-in-nastavitev-ročnega-fokusa) — vrstica 75
+  - [2. Kalibracija objektiva (odprava popačenja leče)](#2-kalibracija-objektiva-odprava-popačenja-leče) — vrstica 85
+  - [3. Kalibracija delovne ravnine (pretvorba pikslov v milimetre)](#3-kalibracija-delovne-ravnine-pretvorba-pikslov-v-milimetre) — vrstica 91
+  - [4. Detekcija tablet in kapsul v živo](#4-detekcija-tablet-in-kapsul-v-živo) — vrstica 97
+  - [5. Testiranje brez kamere (slika ali sintetični test)](#5-testiranje-brez-kamere-slika-ali-sintetični-test) — vrstica 103
+- [Vsi CLI parametri (stikala)](#vsi-cli-parametri-stikala) — vrstica 116
+  - [`src/calibration/calibrate_camera.py`](#srccalibrationcalibrate_camerapy) — vrstica 118
+  - [`src/vision/detect_pills.py`](#srcvisiondetect_pillspy) — vrstica 130
+- [Tipkovnične bližnjice v odprtem oknu](#tipkovnične-bližnjice-v-odprtem-oknu) — vrstica 144
+  - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 146
+  - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 153
+  - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 160
+- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 170
+
 ## Ciljna strojna oprema
 - **Kamera:** Daheng MER2-503-23GM-P (mono, 2448 × 2048, GigE PoE)
 - **Objektiv:** Daheng HN-P-0828-6M-C2/3 (8 mm, F2.8)
