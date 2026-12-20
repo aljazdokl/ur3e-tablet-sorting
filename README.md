@@ -1,6 +1,6 @@
 # Sortiranje tablet z robotom UR3e na podlagi strojnega vida
 
-Programska oprema za magistrsko delo: zaznavanje položaja, dimenzij in orientacije tablet ter kapsul s pomočjo strojnega vida ter komunikacija z robotom Universal Robots UR3e.
+Programska oprema za magistrsko delo: kalibracija kamere, zaznavanje položaja $(X, Y)$, dimenzij $(L, W)$ in orientacije ($\theta$) tablet ter kapsul na podlagi strojnega vida ter komunikacija z robotom Universal Robots UR3e.
 
 ## Ciljna strojna oprema
 - **Kamera:** Daheng MER2-503-23GM-P (mono, 2448 × 2048, GigE PoE)
@@ -8,10 +8,146 @@ Programska oprema za magistrsko delo: zaznavanje položaja, dimenzij in orientac
 - **Osvetlitev:** TMS HLSW-00-100-1-W-24V (bela obročasta osvetlitev)
 - **Robot:** Universal Robots UR3e
 - **Prijemalo:** Schmalz ROB-SET ECBPMi UR (vakuumske sesalke FSGA 4 / 6 / 8)
+- **Prototipni zajem (razvoj brez industrijske kamere):** telefon prek **DroidCam Client** (`DroidCam Video`, USB) + šahovnica 9×6 (20 mm) + črni A4 papir
 
 ## Struktura projekta
-- `src/vision/` — zajem slike (kamera / spletna kamera / testne slike), segmentacija, detekcija tablet in kapsul (položaj, dimenzije, orientacija)
-- `src/calibration/` — kalibracija kamere (odprava distorzije) in homografija / koordinatna transformacija (piksli → mm robota)
-- `src/robot/` — komunikacija z UR3e (simulator / realni robot) in načrtovanje cikla pobiranja
-- `data/samples/` — vzorčne testne slike za razvoj brez fizične kamere
-- `tests/` — avtomatski testi in skripte za merjenje natančnosti
+```text
+code/
+├── src/
+│   ├── vision/
+│   │   ├── camera.py            # Nizkolatenčni zajem (DroidCam Video / HTTP / indeks) + flash + undistort
+│   │   └── detect_pills.py      # 5-stopenjska detekcija tablet in kapsul
+│   ├── calibration/
+│   │   └── calibrate_camera.py  # Predogled fokusa, kalibracija objektiva in kalibracija ravnine (px -> mm)
+│   └── robot/                   # Komunikacija z UR3e (v pripravi)
+├── data/
+│   ├── calibration/             # Shranjene kalibracije (.npz in .json)
+│   └── samples/                 # Shranjeni testni posnetki in sintetični test
+├── tests/                       # Avtomatski testi
+└── requirements.txt
+```
+
+---
+
+## Namestitev (prvi zagon)
+
+V PowerShellu se premakni v mapo `code`:
+```powershell
+cd "c:\Users\Lucy\Moj disk\___PhoneCloud___\h-Magistrska\code"
+```
+
+Če virtualno okolje `.venv` še ne obstaja:
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+*(Opcijsko: aktivacija okolja v trenutni lupini, da ni treba pisati `.\.venv\Scripts\python.exe`:)*
+```powershell
+.\.venv\Scripts\Activate.ps1
+```
+
+---
+
+## Delovni potek z DroidCam Client (USB)
+
+Pred zagonom odpri **DroidCam Client** na PC in poveži telefon prek USB (tako lahko v DroidCam Client sproti nastavljaš **ročni fokus**). Privzeti vir v vseh skriptah je `--source "DroidCam Video"`.
+
+### 1. Predogled slike in nastavitev ročnega fokusa
+Odpre sliko v živo z merilnikom ostrine (*Focus score* — višja vrednost = ostrejša slika):
+```powershell
+.\.venv\Scripts\python.exe src\calibration\calibrate_camera.py --mode preview
+```
+Z vključenim flashom na telefonu:
+```powershell
+.\.venv\Scripts\python.exe src\calibration\calibrate_camera.py --mode preview --flash
+```
+
+### 2. Kalibracija objektiva (odprava popačenja leče)
+Uporabi šahovnico **9×6 notranjih kotov, kvadratki 20 mm**. Pritisni `SPACE` pri 12–15 različnih kotih/položajih šahovnice, nato pritisni `c` za izračun in shranjevanje v `data/calibration/camera_calibration.npz` (+ `.json`):
+```powershell
+.\.venv\Scripts\python.exe src\calibration\calibrate_camera.py --mode lens --flash
+```
+
+### 3. Kalibracija delovne ravnine (pretvorba pikslov v milimetre)
+Pritrdi telefon nad črni A4 papir (enaka višina in fokus kot pri meritvah), položi šahovnico **plosko na papir** in pritisni `SPACE` za shranjevanje homografije v `data/calibration/plane_calibration.npz` (+ `.json`):
+```powershell
+.\.venv\Scripts\python.exe src\calibration\calibrate_camera.py --mode plane --flash
+```
+
+### 4. Detekcija tablet in kapsul v živo
+Zazna položaj $(X, Y)$ v **mm**, dimenzije $(L \times W)$ v **mm**, tip (tableta / kapsula) in orientacijo kapsul ($\theta$):
+```powershell
+.\.venv\Scripts\python.exe src\vision\detect_pills.py --flash
+```
+
+### 5. Testiranje brez kamere (slika ali sintetični test)
+Zagon na shranjeni sliki:
+```powershell
+.\.venv\Scripts\python.exe src\vision\detect_pills.py --image data\samples\capture.png
+```
+Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri natančnost algoritma):
+```powershell
+.\.venv\Scripts\python.exe src\vision\detect_pills.py --synthetic
+.\.venv\Scripts\python.exe src\vision\detect_pills.py --synthetic --no-gui
+```
+
+---
+
+## Vsi CLI parametri (stikala)
+
+### `src/calibration/calibrate_camera.py`
+| Parameter | Privzeto | Opis |
+|---|---|---|
+| `--mode {preview,lens,plane}` | `preview` | Način delovanja (`preview`, `lens`, `plane`) |
+| `--source SOURCE` | `"DroidCam Video"` | Vir kamere: ime DirectShow naprave, `usb-http`, URL (`http://<ip>:4747/video`) ali indeks (`0`, `1`, …) |
+| `--cols INT` | `9` | Število notranjih kotov šahovnice vodoravno |
+| `--rows INT` | `6` | Število notranjih kotov šahovnice navpično |
+| `--square-mm FLOAT` | `20.0` | Velikost enega kvadratka šahovnice v mm |
+| `--rotate {0,90,180,270}` | `0` | Začetna rotacija slike v smeri urinega kazalca |
+| `--flash` | izklopljeno | Ob zagonu vklopi LED lučko na telefonu (ob izhodu jo samodejno izklopi) |
+| `--droidcam-url URL` | `http://127.0.0.1:4747` | Naslov DroidCam kontrolnega API-ja za upravljanje lučke |
+
+### `src/vision/detect_pills.py`
+| Parameter | Privzeto | Opis |
+|---|---|---|
+| `--source SOURCE` | `"DroidCam Video"` | Vir kamere: `"DroidCam Video"`, `usb-http`, URL ali indeks (`0`, `1`, …) |
+| `--image PATH` | `None` | Zažene detekcijo na statični sliki namesto na kameri |
+| `--synthetic` | izklopljeno | Zažene sintetični samotest brez kamere |
+| `--no-gui` | izklopljeno | Brez prikaza okna (uporabno za skriptne/avtomatske teste) |
+| `--min-area FLOAT` | `200.0` | Minimalna površina objekta v pikslih (filtriranje drobnega šuma) |
+| `--rotate {0,90,180,270}` | `0` | Začetna rotacija slike v smeri urinega kazalca |
+| `--flash` | izklopljeno | Ob zagonu vklopi LED lučko na telefonu (ob izhodu jo samodejno izklopi) |
+| `--droidcam-url URL` | `http://127.0.0.1:4747` | Naslov DroidCam kontrolnega API-ja za upravljanje lučke |
+
+---
+
+## Tipkovnične bližnjice v odprtem oknu
+
+### Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)
+| Tipka | Funkcija |
+|---|---|
+| `f` | Vklop / izklop LED lučke (flash) na telefonu |
+| `r` | Rotacija slike za 90° v smeri urinega kazalca |
+| `q` ali `ESC` | Izhod iz programa |
+
+### Samo v `calibrate_camera.py`
+| Tipka | Funkcija |
+|---|---|
+| `SPACE` | Zajem trenutnega pogleda šahovnice (`lens` / `plane`) |
+| `c` | Izračun in shranjevanje kalibracije objektiva (`lens`, min. 6 zajemov) |
+| `u` | Preklop predogleda odpravljenega popačenja (*undistorted*, po kalibraciji) |
+
+### Samo v `detect_pills.py`
+| Tipka | Funkcija |
+|---|---|
+| `t` | Preklop praga segmentacije: **Otsu** ↔ **Adaptivni prag** |
+| `w` | Vklop / izklop **Watershed** ločevanja dotikajočih se tablet |
+| `m` | Prikaz / skrivanje binarne maske zraven glavne slike |
+| `s` | Shrani trenutni posnetek (surovo + označeno sliko) v `data/samples/` |
+
+---
+
+## Pogoste težave (DroidCam)
+- **Zelen zaslon v `DroidCam Video`:** V DroidCam Client klikni **File → Exit** in ga ponovno zaženi (ali ponovno zaženi računalnik po sveži namestitvi gonilnika). V Windows nastavitvah (*Settings → Bluetooth & devices → Cameras → DroidCam Video → Advanced camera settings*) omogoči *»Allow multiple apps to use the camera at the same time«*.
+- **Pomoč za katerokoli skripto:** Dodaj `--help` (npr. `.\.venv\Scripts\python.exe src\vision\detect_pills.py --help`).
