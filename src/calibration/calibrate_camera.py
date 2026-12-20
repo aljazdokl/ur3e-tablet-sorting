@@ -18,6 +18,9 @@ Controls:
   u     : Toggle undistorted preview (after lens calibration)
   f     : Toggle phone LED flash (torch) on/off
   r     : Rotate preview 90 degrees clockwise
+  z     : Reset focus peak tracker (preview mode)
+  h     : Toggle red overexposure highlight (preview mode)
+  +/-   : Grow or shrink ROI measurement box (preview mode)
   q/ESC : Quit
 """
 
@@ -40,6 +43,7 @@ from src.vision.camera import (
     DEFAULT_SOURCE,
     CameraStream,
     FastUndistorter,
+    analyze_camera_setup,
     compute_focus_score,
     hud_scale,
     is_green_driver_frame,
@@ -99,12 +103,17 @@ def draw_green_warning(img: np.ndarray) -> None:
 
 
 def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> None:
-    """Live DroidCam preview with manual focus sharpness score."""
-    print("Preview started. Adjust manual focus in DroidCam Client and watch Focus score peak.")
-    print("Controls: f = toggle phone flash, r = rotate 90 deg, q/ESC = quit")
+    """Live DroidCam preview with MF (focus peak), EV (exposure/clipping), and WB (RGB balance) checks."""
+    print("Preview started. Place black A4 paper + pills/checkerboard inside the cyan ROI box.")
+    print("Controls: f=flash | z=reset focus peak | h=red overexposure mask | +/-=resize ROI | r=rotate | q=quit")
     flash_on = False
     if flash:
         flash_on = toggle_droidcam_flash(control_url)
+
+    roi_frac = 0.50
+    focus_peak = 0.0
+    show_clip_mask = False
+
     try:
         with CameraStream(source, rotate_deg=rotate_deg) as cam:
             while True:
@@ -117,20 +126,104 @@ def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> 
                 if is_green_driver_frame(frame):
                     draw_green_warning(display)
                 else:
-                    focus = compute_focus_score(frame)
-                    fs, ft = hud_scale(display)
-                    hud = (
-                        f"Source: {source} ({frame.shape[1]}x{frame.shape[0]}) | Focus: {focus:.1f} | "
-                        f"f:flash  r:rot  q:quit"
-                    )
-                    cv2.putText(display, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 0), ft)
+                    m = analyze_camera_setup(frame, roi_frac=roi_frac)
+                    if m.focus_score > focus_peak:
+                        focus_peak = m.focus_score
+                    peak_pct = (m.focus_score / focus_peak * 100.0) if focus_peak > 0 else 0.0
 
-                show_fitted("DroidCam Preview & Focus Meter", display)
+                    x0, y0, x1, y1 = m.roi_box
+                    # Optional red overlay on blown-out / clipped pixels inside ROI
+                    if show_clip_mask:
+                        roi_gray = cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+                        clipped = roi_gray >= 252
+                        display[y0:y1, x0:x1][clipped] = (0, 0, 255)
+
+                    # Draw cyan measurement ROI box (keeps brown chair / outer desk out of measurements)
+                    fs, ft = hud_scale(display)
+                    box_t = max(2, ft - 1)
+                    cv2.rectangle(display, (x0, y0), (x1, y1), (255, 255, 0), box_t)
+                    cv2.putText(
+                        display,
+                        f"Measurement ROI ({int(roi_frac * 100)}%) - fit inside black A4 paper (+/-)",
+                        (x0 + 8, max(int(30 * fs), y0 - 10)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        fs * 0.72,
+                        (255, 255, 0),
+                        max(1, ft - 1),
+                    )
+
+                    # Semi-transparent top status panel for crisp readability
+                    line_h = int(42 * fs)
+                    panel_h = line_h * 4 + int(20 * fs)
+                    overlay = display.copy()
+                    cv2.rectangle(overlay, (0, 0), (display.shape[1], panel_h), (18, 18, 18), -1)
+                    cv2.addWeighted(overlay, 0.72, display, 0.28, 0, display)
+
+                    mf_color = (0, 230, 0) if peak_pct >= 93.0 else (0, 200, 255)
+                    ev_color = (0, 230, 0) if m.ev_status == "OK" else (0, 80, 255)
+                    wb_color = (
+                        (0, 230, 0)
+                        if m.wb_status == "OK"
+                        else ((180, 180, 180) if m.wb_status == "NO WHITE IN ROI" else (0, 200, 255))
+                    )
+
+                    wb_vals = (
+                        f"R:{m.wb_rgb[0]:.0f} G:{m.wb_rgb[1]:.0f} B:{m.wb_rgb[2]:.0f}"
+                        if m.wb_rgb is not None
+                        else "put white pill/board in ROI"
+                    )
+
+                    rows_hud = [
+                        (
+                            f"MF (Focus): {m.focus_score:.0f} / Peak: {focus_peak:.0f} ({peak_pct:.0f}%)  "
+                            f"{'OK' if peak_pct >= 93.0 else 'ADJUST'}   [z:reset peak]",
+                            mf_color,
+                        ),
+                        (
+                            f"EV (Exposure): {m.ev_status} | BG:{m.bg_luma:.0f} (15-55)  "
+                            f"HI:{m.hi_luma:.0f} (175-245)  Clip:{m.clipped_pct:.2f}%   [h:red clip={'ON' if show_clip_mask else 'OFF'}]",
+                            ev_color,
+                        ),
+                        (
+                            f"WB (White Bal): {m.wb_status} ({wb_vals})",
+                            wb_color,
+                        ),
+                        (
+                            f"{source} ({frame.shape[1]}x{frame.shape[0]}) | f:flash  z:reset peak  h:clip mask  +/-:ROI  r:rot  q:quit",
+                            (220, 220, 220),
+                        ),
+                    ]
+                    for idx_r, (txt, col) in enumerate(rows_hud):
+                        scale_row = fs * 0.85 if idx_r < 3 else fs * 0.72
+                        thick_row = max(1, ft - 1) if idx_r == 3 else ft
+                        cv2.putText(
+                            display,
+                            txt,
+                            (20, int(36 * fs) + idx_r * line_h),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            scale_row,
+                            col,
+                            thick_row,
+                            cv2.LINE_AA,
+                        )
+
+                show_fitted("DroidCam Preview & Setup Check", display)
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
                 elif key == ord("r"):
                     cam.rotate_deg = (cam.rotate_deg + 90) % 360
+                    focus_peak = 0.0
+                elif key == ord("z"):
+                    focus_peak = 0.0
+                elif key == ord("h"):
+                    show_clip_mask = not show_clip_mask
+                elif key in (ord("+"), ord("=")):
+                    roi_frac = min(0.95, roi_frac + 0.05)
+                    focus_peak = 0.0
+                elif key in (ord("-"), ord("_")):
+                    roi_frac = max(0.20, roi_frac - 0.05)
+                    focus_peak = 0.0
                 elif key == ord("f"):
                     if toggle_droidcam_flash(control_url):
                         flash_on = not flash_on

@@ -17,6 +17,7 @@ import subprocess
 import threading
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
 
 import av
@@ -128,6 +129,94 @@ def rotate_frame(frame: np.ndarray, rotate_deg: int = 0) -> np.ndarray:
     """Rotate a BGR frame clockwise by 0, 90, 180, or 270 degrees."""
     code = _ROTATE_CODES.get(rotate_deg % 360)
     return cv2.rotate(frame, code) if code is not None else frame
+
+
+@dataclass
+class CameraMetrics:
+    focus_score: float
+    bg_luma: float           # 20th percentile brightness inside ROI (black A4 paper)
+    hi_luma: float           # 99th percentile brightness inside ROI (white pills/squares)
+    contrast: float          # hi_luma - bg_luma
+    clipped_pct: float       # % of pixels >= 252 inside ROI (overexposure / blooming)
+    ev_status: str           # "OK", "OVEREXPOSED", "BG TOO BRIGHT", "TOO DARK", "LOW CONTRAST"
+    wb_rgb: tuple[float, float, float] | None  # mean (R, G, B) of bright neutral pixels inside ROI
+    wb_status: str           # "OK", "TOO WARM (R>B)", "TOO COOL (B>R)", "NO WHITE IN ROI"
+    roi_box: tuple[int, int, int, int]  # (x0, y0, x1, y1)
+
+
+def compute_roi_box(frame_shape: tuple[int, ...], roi_frac: float = 0.5) -> tuple[int, int, int, int]:
+    """Return a centered (x0, y0, x1, y1) box covering `roi_frac` of width and height."""
+    h, w = frame_shape[:2]
+    frac = max(0.15, min(1.0, roi_frac))
+    rw, rh = int(w * frac), int(h * frac)
+    x0 = (w - rw) // 2
+    y0 = (h - rh) // 2
+    return x0, y0, x0 + rw, y0 + rh
+
+
+def analyze_camera_setup(frame: np.ndarray, roi_frac: float = 0.5) -> CameraMetrics:
+    """Measure MF (sharpness), EV (black BG / white peak / clipping), and WB (RGB balance) inside a centered ROI.
+
+    Measuring only inside the centered ROI ignores surrounding table/chair clutter outside the black A4 paper.
+    """
+    x0, y0, x1, y1 = compute_roi_box(frame.shape, roi_frac)
+    roi = frame[y0:y1, x0:x1]
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+
+    focus = compute_focus_score(gray)
+
+    # Subsample ROI slightly for fast percentile calculation on 1440p frames
+    gray_small = gray[::2, ::2]
+    bg_luma = float(np.percentile(gray_small, 20))
+    hi_luma = float(np.percentile(gray_small, 99.0))
+    contrast = hi_luma - bg_luma
+    clipped_pct = float(np.mean(gray_small >= 252) * 100.0)
+
+    if clipped_pct > 1.0:
+        ev_status = "OVEREXPOSED (lower EV)"
+    elif bg_luma > 85.0:
+        ev_status = "BG TOO BRIGHT (lower EV)"
+    elif hi_luma < 130.0:
+        ev_status = "TOO DARK (raise EV / flash)"
+    elif contrast < 80.0:
+        ev_status = "LOW CONTRAST"
+    else:
+        ev_status = "OK"
+
+    # White balance check on bright non-clipped pixels (white pills or checkerboard squares) inside ROI
+    wb_rgb: tuple[float, float, float] | None = None
+    wb_status = "NO WHITE IN ROI"
+    if roi.ndim == 3:
+        roi_small = roi[::2, ::2]
+        white_mask = (gray_small >= max(135.0, float(np.percentile(gray_small, 95)))) & (gray_small < 250)
+        if int(np.count_nonzero(white_mask)) >= 50:
+            bgr_vals = roi_small[white_mask]
+            mean_b, mean_g, mean_r = bgr_vals.mean(axis=0)
+            wb_rgb = (float(mean_r), float(mean_g), float(mean_b))
+            avg = (mean_r + mean_g + mean_b) / 3.0
+            if avg > 1.0:
+                rb_diff = (mean_r - mean_b) / avg
+                max_dev = max(abs(mean_r - avg), abs(mean_g - avg), abs(mean_b - avg)) / avg
+                if max_dev <= 0.10:
+                    wb_status = "OK"
+                elif rb_diff > 0.08:
+                    wb_status = "TOO WARM (lower K)"
+                elif rb_diff < -0.08:
+                    wb_status = "TOO COOL (raise K)"
+                else:
+                    wb_status = "SLIGHT TINT"
+
+    return CameraMetrics(
+        focus_score=focus,
+        bg_luma=bg_luma,
+        hi_luma=hi_luma,
+        contrast=contrast,
+        clipped_pct=clipped_pct,
+        ev_status=ev_status,
+        wb_rgb=wb_rgb,
+        wb_status=wb_status,
+        roi_box=(x0, y0, x1, y1),
+    )
 
 
 def compute_focus_score(frame: np.ndarray, max_width: int = 960) -> float:

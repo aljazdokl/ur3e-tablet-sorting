@@ -19,8 +19,8 @@ Programska oprema za magistrsko delo: kalibracija kamere, zaznavanje položaja $
 - [Tipkovnične bližnjice v odprtem oknu](#tipkovnične-bližnjice-v-odprtem-oknu) — vrstica 152
   - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 154
   - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 161
-  - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 168
-- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 178
+  - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 171
+- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 181
 
 ## Ciljna strojna oprema
 - **Kamera:** Daheng MER2-503-23GM-P (mono, 2448 × 2048, GigE PoE)
@@ -164,6 +164,9 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 | `SPACE` | Zajem trenutnega pogleda šahovnice (`lens` / `plane`) |
 | `c` | Izračun in shranjevanje kalibracije objektiva (`lens`, min. 6 zajemov) |
 | `u` | Preklop predogleda odpravljenega popačenja (*undistorted*, po kalibraciji) |
+| `z` | Ponastavi najvišjo vrednost fokusa (*Focus Peak*) v `preview` načinu |
+| `h` | Vklop / izklop rdeče oznake preosvetljenih pikslov (*clipping*) v `preview` načinu |
+| `+` / `-` | Poveča / pomanjša merilni okvir (ROI) na črnem A4 papirju v `preview` načinu |
 
 ### Samo v `detect_pills.py`
 | Tipka | Funkcija |
