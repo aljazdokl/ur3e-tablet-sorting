@@ -51,14 +51,14 @@ def find_corners(gray: np.ndarray, pattern_size: tuple[int, int]) -> tuple[bool,
 
 
 def open_camera(camera_index: int, width: int | None = None, height: int | None = None) -> cv2.VideoCapture:
-    """Open webcam (DirectShow backend on Windows for fast startup with Iriun)."""
+    """Open webcam (DirectShow backend on Windows for fast startup with DroidCam)."""
     cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
     if not cap.isOpened():
         cap = cv2.VideoCapture(camera_index)
     if not cap.isOpened():
         raise RuntimeError(
             f"Cannot open camera index {camera_index}. "
-            "Make sure Iriun Webcam is running or try --camera 0 / --camera 1."
+            "Make sure DroidCam Client is running or try --camera 0 / --camera 1."
         )
     if width:
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)

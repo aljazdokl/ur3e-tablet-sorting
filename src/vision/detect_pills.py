@@ -8,7 +8,7 @@ Implements the 5-step classical computer vision pipeline:
   5. Classification (tablet vs. capsule + optional mm conversion via homography)
 
 Usage:
-  Live webcam (Iriun Webcam):
+  Live webcam (DroidCam):
     python src/vision/detect_pills.py --camera 0
 
   Static image:
@@ -362,7 +362,7 @@ def generate_synthetic_test_image() -> tuple[np.ndarray, CalibrationData]:
 
 
 def run_live(camera_index: int, min_area_px: float) -> None:
-    """Run real-time pill detection on a webcam (e.g. Iriun Webcam)."""
+    """Run real-time pill detection on a webcam (e.g. DroidCam)."""
     calib = load_calibration()
     print(
         f"Calibration loaded -> lens: {'YES' if calib.camera_matrix is not None else 'NO'}, "
@@ -373,7 +373,7 @@ def run_live(camera_index: int, min_area_px: float) -> None:
     if not cap.isOpened():
         cap = cv2.VideoCapture(camera_index)
     if not cap.isOpened():
-        raise RuntimeError(f"Cannot open camera {camera_index}. Start Iriun Webcam or try another --camera index.")
+        raise RuntimeError(f"Cannot open camera {camera_index}. Start DroidCam Client or try another --camera index.")
 
     use_adaptive = False
     use_watershed = True
