@@ -20,7 +20,7 @@ Programska oprema za magistrsko delo: kalibracija kamere, zaznavanje položaja $
   - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 156
   - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 165
   - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 173
-- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 185
+- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 186
 
 ## Ciljna strojna oprema
 - **Kamera:** Daheng MER2-503-23GM-P (mono, 2448 × 2048, GigE PoE)
@@ -174,11 +174,12 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 | Tipka | Funkcija |
 |---|---|
 | `t` | Preklop metode segmentacije: **bgsub** → **adaptive** → **otsu** |
-| `[` / `]` | Zmanjša / poveča kontrastni prag za `bgsub` |
+| `,` / `.` | Zmanjša / poveča kontrastni prag za `bgsub` |
 | `o` | Vklop / izklop ROI okvira (samo črni papir ↔ cela slika) |
 | `w` | Vklop / izklop **Watershed** ločevanja dotikajočih se tablet |
-| `m` | Prikaz / skrivanje binarne maske zraven glavne slike |
-| `s` | Shrani trenutni posnetek (surovo + označeno sliko) v `data/samples/` |
+| `m` | Prikaz / skrivanje spodnje slike koraka obdelave (pod glavno sliko) |
+| `1`–`5` | Izbira koraka obdelave v spodnjem pogledu (`1` predobdelava/blur, `2` ocena ozadja, `3` kontrastni signal, `4` binarna maska, `5` razdaljna transformacija za Watershed) |
+| `s` | Shrani trenutni posnetek (surovo + prikazano sliko) v `data/samples/` |
 
 ---
 

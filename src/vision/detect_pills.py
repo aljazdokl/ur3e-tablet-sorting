@@ -59,6 +59,26 @@ THRESH_MODES = ("bgsub", "adaptive", "otsu")
 
 
 @dataclass
+class PipelineStages:
+    """Intermediate images for inspecting every step of the computer-vision pipeline (keys 1-5)."""
+
+    preprocessed: np.ndarray   # 1: Grayscale + Gaussian blur (after undistort)
+    background: np.ndarray     # 2: Estimated smooth lighting background
+    signal: np.ndarray         # 3: Contrast signal (bg-subtracted + color saturation lift)
+    mask: np.ndarray           # 4: Cleaned binary mask (threshold + morphology)
+    distance_vis: np.ndarray   # 5: Distance transform heatmap (input to Watershed)
+
+
+STAGE_NAMES: dict[int, str] = {
+    1: "1/5 Preprocessed (Gray + Blur)",
+    2: "2/5 Estimated Background (Lighting)",
+    3: "3/5 Contrast Signal (BG-Sub + Color)",
+    4: "4/5 Binary Mask (Threshold + Morph)",
+    5: "5/5 Distance Transform (Watershed)",
+}
+
+
+@dataclass
 class DetectedObject:
     obj_id: int
     kind: str  # "tablet" or "capsule"
@@ -190,8 +210,11 @@ def segment(
     mode: str = "bgsub",
     bgsub_thresh: int = 28,
     roi_box: tuple[int, int, int, int] | None = None,
-) -> np.ndarray:
-    """Step 2: Binarize pills/capsules on dark background and clean mask morphologically."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Step 2: Binarize pills/capsules on dark background.
+
+    Returns (mask, background_gray, signal_gray) — full frame size — for live pipeline inspection.
+    """
     h, w = blurred_gray.shape[:2]
     if roi_box is not None:
         x0, y0, x1, y1 = roi_box
@@ -202,26 +225,21 @@ def segment(
         sub_gray = blurred_gray
         sub_bgr = frame_bgr if (frame_bgr is not None and frame_bgr.ndim == 3) else None
 
+    if sub_bgr is not None:
+        blur_bgr = cv2.GaussianBlur(sub_bgr, (5, 5), 0)
+        bg_bgr = _estimate_background_fast(blur_bgr)
+        sub_bg_gray = cv2.cvtColor(bg_bgr, cv2.COLOR_BGR2GRAY)
+        max_pos = np.max(cv2.subtract(blur_bgr, bg_bgr), axis=2)
+        sat_img = np.max(blur_bgr, axis=2) - np.min(blur_bgr, axis=2)
+        sat_bg = np.max(bg_bgr, axis=2) - np.min(bg_bgr, axis=2)
+        sat_diff = cv2.subtract(sat_img, sat_bg)
+        sub_signal = np.maximum(max_pos, sat_diff)
+    else:
+        sub_bg_gray = _estimate_background_fast(sub_gray)
+        sub_signal = cv2.subtract(sub_gray, sub_bg_gray)
+
     if mode == "bgsub":
-        if sub_bgr is not None:
-            # Color-aware background contrast:
-            #   1) max positive channel lift (bright pills & bright colored channels vs. paper)
-            #   2) color saturation lift above neutral paper (catches dark blue/red/green
-            #      capsule halves while ignoring neutral dark shadows!)
-            blur_bgr = cv2.GaussianBlur(sub_bgr, (5, 5), 0)
-            bg_bgr = _estimate_background_fast(blur_bgr)
-            max_pos = np.max(cv2.subtract(blur_bgr, bg_bgr), axis=2)
-
-            sat_img = np.max(blur_bgr, axis=2) - np.min(blur_bgr, axis=2)
-            sat_bg = np.max(bg_bgr, axis=2) - np.min(bg_bgr, axis=2)
-            sat_diff = cv2.subtract(sat_img, sat_bg)
-
-            signal = np.maximum(max_pos, sat_diff)
-        else:
-            bg = _estimate_background_fast(sub_gray)
-            signal = cv2.subtract(sub_gray, bg)
-
-        sub_mask = _hysteresis_threshold(signal, high_thresh=bgsub_thresh, low_ratio=0.45)
+        sub_mask = _hysteresis_threshold(sub_signal, high_thresh=bgsub_thresh, low_ratio=0.45)
     elif mode == "adaptive":
         block = max(51, int(round(sub_gray.shape[1] / 16)) | 1)
         sub_mask = cv2.adaptiveThreshold(
@@ -238,9 +256,13 @@ def segment(
 
     if roi_box is not None:
         mask = np.zeros((h, w), dtype=np.uint8)
+        bg_full = np.zeros((h, w), dtype=np.uint8)
+        sig_full = np.zeros((h, w), dtype=np.uint8)
         mask[y0:y1, x0:x1] = sub_mask
-        return mask
-    return sub_mask
+        bg_full[y0:y1, x0:x1] = sub_bg_gray
+        sig_full[y0:y1, x0:x1] = sub_signal
+        return mask, bg_full, sig_full
+    return sub_mask, sub_bg_gray, sub_signal
 
 
 def separate_touching_objects(
@@ -377,6 +399,43 @@ def analyze_contours(
     return results
 
 
+def _make_distance_heatmap(mask: np.ndarray) -> np.ndarray:
+    """Visualize Distance Transform (Step 3) as a color heatmap (peaks = pill centers)."""
+    dist = cv2.distanceTransform(mask, cv2.DIST_L2, 5)
+    max_d = float(dist.max())
+    if max_d > 0:
+        norm = np.uint8(np.clip(dist / max_d * 255.0, 0, 255))
+    else:
+        norm = np.zeros(mask.shape[:2], dtype=np.uint8)
+    heat = cv2.applyColorMap(norm, cv2.COLORMAP_TURBO)
+    heat[mask == 0] = (0, 0, 0)
+    return heat
+
+
+def render_pipeline_stage(stages: PipelineStages, stage_num: int, roi_box: tuple[int, int, int, int] | None) -> np.ndarray:
+    """Format the selected intermediate stage (1-5) as a labeled BGR image for the bottom panel."""
+    if stage_num == 1:
+        panel = cv2.cvtColor(stages.preprocessed, cv2.COLOR_GRAY2BGR)
+    elif stage_num == 2:
+        panel = cv2.cvtColor(stages.background, cv2.COLOR_GRAY2BGR)
+    elif stage_num == 3:
+        # Boost visibility slightly (0..255) so faint colored capsule contrast is easy to inspect
+        panel = cv2.cvtColor(stages.signal, cv2.COLOR_GRAY2BGR)
+    elif stage_num == 5:
+        panel = stages.distance_vis.copy()
+    else:
+        panel = cv2.cvtColor(stages.mask, cv2.COLOR_GRAY2BGR)
+
+    fs, ft = hud_scale(panel)
+    if roi_box is not None:
+        x0, y0, x1, y1 = roi_box
+        cv2.rectangle(panel, (x0, y0), (x1, y1), (255, 255, 0), max(2, ft - 1))
+
+    title = f"Stage {STAGE_NAMES.get(stage_num, STAGE_NAMES[4])}   [keys 1-5 to switch, m to hide]"
+    _draw_boxed_text(panel, title, (18, int(36 * fs)), fs * 0.78, (0, 255, 255), max(1, ft - 1))
+    return panel
+
+
 def detect_pills(
     frame: np.ndarray,
     calib: CalibrationData,
@@ -386,16 +445,27 @@ def detect_pills(
     min_area_px: float = 200.0,
     use_undistort: bool = True,
     roi_box: tuple[int, int, int, int] | None = None,
-) -> tuple[np.ndarray, np.ndarray, list[DetectedObject]]:
+    compute_distance_vis: bool = False,
+) -> tuple[np.ndarray, PipelineStages, list[DetectedObject]]:
     work, blurred = preprocess(frame, calib, use_undistort=use_undistort)
-    mask = segment(blurred, frame_bgr=work, mode=thresh_mode, bgsub_thresh=bgsub_thresh, roi_box=roi_box)
+    mask, bg_gray, signal_gray = segment(
+        blurred, frame_bgr=work, mode=thresh_mode, bgsub_thresh=bgsub_thresh, roi_box=roi_box
+    )
     if use_watershed:
         contours = separate_touching_objects(work, mask)
     else:
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         contours = list(contours)
     detections = analyze_contours(contours, calib, min_area_px=min_area_px)
-    return work, mask, detections
+    dist_vis = _make_distance_heatmap(mask) if compute_distance_vis else np.zeros((mask.shape[0], mask.shape[1], 3), dtype=np.uint8)
+    stages = PipelineStages(
+        preprocessed=blurred,
+        background=bg_gray,
+        signal=signal_gray,
+        mask=mask,
+        distance_vis=dist_vis,
+    )
+    return work, stages, detections
 
 
 def _draw_boxed_text(
@@ -497,8 +567,8 @@ def run_live(
         f"plane (mm): {'YES' if calib.homography_px_to_mm is not None else 'NO'}"
     )
     print(
-        "Controls: f=flash | u=undistort | t=bgsub/adaptive/otsu | [/]=thresh | "
-        "o=ROI on/off | +/-=ROI size | w=Watershed | m=mask | r=rotate | s=save | q=quit"
+        "Controls: f=flash | u=undistort | t=bgsub/adaptive/otsu | ,/.=thresh | "
+        "o=ROI on/off | +/-=ROI size | w=Watershed | m=pipeline view (1-5 stages) | r=rotate | s=save | q=quit"
     )
 
     has_lens = calib.camera_matrix is not None
@@ -506,7 +576,8 @@ def run_live(
     thresh_idx = 0  # default: "bgsub"
     use_watershed = True
     use_roi = True
-    show_mask = False
+    show_pipeline = False
+    pipeline_stage = 4  # default bottom view: 4 = Binary Mask (keys 1-5 switch stages)
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 
     flash_on = False
@@ -519,6 +590,9 @@ def run_live(
                 ok, frame = cam.read()
                 if not ok or frame is None:
                     break
+
+                roi_box = compute_roi_box(frame.shape, roi_frac) if use_roi else None
+                stages: PipelineStages | None = None
 
                 if is_green_driver_frame(frame):
                     vis = frame.copy()
@@ -533,12 +607,10 @@ def run_live(
                         (0, 220, 255),
                         2,
                     )
-                    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
                     work = frame
                 else:
-                    roi_box = compute_roi_box(frame.shape, roi_frac) if use_roi else None
                     thresh_mode = THRESH_MODES[thresh_idx]
-                    work, mask, detections = detect_pills(
+                    work, stages, detections = detect_pills(
                         frame,
                         calib,
                         thresh_mode=thresh_mode,
@@ -547,6 +619,7 @@ def run_live(
                         min_area_px=min_area_px,
                         use_undistort=use_undistort,
                         roi_box=roi_box,
+                        compute_distance_vis=(show_pipeline and pipeline_stage == 5),
                     )
                     vis = draw_detections(work, detections)
                     fs, ft = hud_scale(vis)
@@ -571,11 +644,11 @@ def run_live(
 
                     hud = (
                         f"Tablets:{tablets} | Capsules:{capsules} | Focus:{focus:.0f} | "
-                        f"{undist_str} | Thresh:{t_str} | {roi_str} | WS:{'ON' if use_watershed else 'OFF'}"
+                        f"{undist_str} | Thresh:{t_str} | {roi_str} | Watershed:{'ON' if use_watershed else 'OFF'}"
                     )
                     legend = (
-                        "Keys: f:flash  u:undist  t:mode  [/]:thresh  o:ROI  +/-:size  "
-                        "w:WS  m:mask  r:rot  s:save  q:quit"
+                        "Keys: f:flash  u:undist  t:mode  ,/.:thresh  o:ROI  +/-:size  "
+                        "w:Watershed  m:mask(1-5)  r:rot  s:save  q:quit"
                     )
                     cv2.putText(
                         vis, hud, (18, int(34 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs * 0.80, (0, 255, 255), ft, cv2.LINE_AA
@@ -585,14 +658,19 @@ def run_live(
                         legend,
                         (18, int(34 * fs) + line_h),
                         cv2.FONT_HERSHEY_SIMPLEX,
-                        fs * 0.68,
+                        fs * 0.66,
                         (220, 220, 220),
                         max(1, ft - 1),
                         cv2.LINE_AA,
                     )
 
-                display = np.hstack([vis, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)]) if show_mask else vis
-                show_fitted("Pill & Capsule Detection", display, max_w=1600 if show_mask else 1280, max_h=820)
+                if show_pipeline and stages is not None:
+                    bottom = render_pipeline_stage(stages, pipeline_stage, roi_box)
+                    display = np.vstack([vis, bottom])
+                    show_fitted("Pill & Capsule Detection", display, max_w=1280, max_h=940)
+                else:
+                    display = vis
+                    show_fitted("Pill & Capsule Detection", display, max_w=1280, max_h=820)
 
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
@@ -607,9 +685,9 @@ def run_live(
                         print("No camera_calibration.npz loaded — run '--mode lens' first.")
                 elif key == ord("t"):
                     thresh_idx = (thresh_idx + 1) % len(THRESH_MODES)
-                elif key == ord("["):
+                elif key == ord(","):
                     bgsub_thresh = max(8, bgsub_thresh - 3)
-                elif key == ord("]"):
+                elif key == ord("."):
                     bgsub_thresh = min(150, bgsub_thresh + 3)
                 elif key == ord("o"):
                     use_roi = not use_roi
@@ -620,7 +698,10 @@ def run_live(
                 elif key == ord("w"):
                     use_watershed = not use_watershed
                 elif key == ord("m"):
-                    show_mask = not show_mask
+                    show_pipeline = not show_pipeline
+                elif key in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
+                    pipeline_stage = int(chr(key))
+                    show_pipeline = True
                 elif key == ord("r"):
                     cam.rotate_deg = (cam.rotate_deg + 90) % 360
                 elif key == ord("s"):
@@ -628,7 +709,7 @@ def run_live(
                     raw_path = SAMPLES_DIR / f"capture_{ts}_raw.png"
                     ann_path = SAMPLES_DIR / f"capture_{ts}_detected.png"
                     cv2.imwrite(str(raw_path), work)
-                    cv2.imwrite(str(ann_path), vis)
+                    cv2.imwrite(str(ann_path), display)
                     print(f"Saved snapshot: {raw_path.name} & {ann_path.name}")
     finally:
         if flash_on:
