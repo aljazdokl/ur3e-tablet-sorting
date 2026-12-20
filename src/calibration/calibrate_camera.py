@@ -1,21 +1,22 @@
-"""Camera lens & work-plane calibration using a 9x6 (20 mm) checkerboard.
+"""Camera preview, lens calibration, and work-plane calibration (9x6, 20 mm checkerboard).
+
+Built from scratch for DroidCam Client ('DroidCam Video') with a live manual-focus sharpness meter.
 
 Usage:
-  0) List working camera indices:
-       python src/calibration/calibrate_camera.py --mode list
+  0) Live camera preview + manual-focus sharpness meter:
+       python src/calibration/calibrate_camera.py --mode preview
 
   1) Lens calibration (intrinsics + distortion):
-       python src/calibration/calibrate_camera.py --mode lens --camera usb
-       python src/calibration/calibrate_camera.py --mode lens --camera http://192.168.1.50:4747/video
+       python src/calibration/calibrate_camera.py --mode lens
 
   2) Work-plane calibration (pixel -> mm homography on black A4 / tray):
-       python src/calibration/calibrate_camera.py --mode plane --camera usb
-       python src/calibration/calibrate_camera.py --mode plane --camera http://192.168.1.50:4747/video
+       python src/calibration/calibrate_camera.py --mode plane
 
-Controls in preview window:
-  SPACE : Capture frame (when checkerboard is detected)
-  c     : Run calibration & save (lens mode, need >= 6 captures)
+Controls:
+  SPACE : Capture checkerboard frame (lens / plane mode)
+  c     : Compute & save lens calibration (need >= 6 captures)
   u     : Toggle undistorted preview (after lens calibration)
+  r     : Rotate preview 90 degrees clockwise
   q/ESC : Quit
 """
 
@@ -33,44 +34,81 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.vision.camera import list_cameras, open_camera, rotate_frame
+from src.vision.camera import (
+    DEFAULT_SOURCE,
+    CameraStream,
+    compute_focus_score,
+    is_green_driver_frame,
+)
 
-DEFAULT_COLS = 9  # inner corners along width
-DEFAULT_ROWS = 6  # inner corners along height
+DEFAULT_COLS = 9       # inner corners along width
+DEFAULT_ROWS = 6       # inner corners along height
 DEFAULT_SQUARE_MM = 20.0
-
 CALIB_DIR = PROJECT_ROOT / "data" / "calibration"
 
 
 def build_object_points(cols: int, rows: int, square_mm: float) -> np.ndarray:
-    """3D coordinates of checkerboard inner corners in the board plane (Z=0)."""
+    """3D coordinates of checkerboard inner corners on Z=0 plane (in mm)."""
     objp = np.zeros((cols * rows, 3), np.float32)
     objp[:, :2] = np.mgrid[0:cols, 0:rows].T.reshape(-1, 2) * square_mm
     return objp
 
 
 def find_corners(gray: np.ndarray, pattern_size: tuple[int, int]) -> tuple[bool, np.ndarray | None]:
-    """Detect checkerboard inner corners with sub-pixel refinement."""
+    """Find checkerboard inner corners with sub-pixel refinement."""
     flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
     found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
     if not found:
         return False, None
-
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
     refined = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
     return True, refined
 
 
-def run_lens_calibration(
-    camera_source: str,
-    cols: int,
-    rows: int,
-    square_mm: float,
-    width: int | None,
-    height: int | None,
-    rotate_deg: int = 0,
-) -> None:
-    """Interactive lens calibration capturing multiple views of the checkerboard."""
+def draw_green_warning(img: np.ndarray) -> None:
+    """Show clear diagnostic overlay if DroidCam Video virtual driver outputs solid green."""
+    h, w = img.shape[:2]
+    cv2.rectangle(img, (20, h // 2 - 75), (w - 20, h // 2 + 75), (20, 20, 20), -1)
+    cv2.rectangle(img, (20, h // 2 - 75), (w - 20, h // 2 + 75), (0, 0, 255), 2)
+    lines = [
+        "DroidCam Video is outputting a GREEN frame (driver not sending video).",
+        "Fix: In DroidCam Client click File -> Exit, reopen DroidCam Client,",
+        "and ensure Windows Settings -> Cameras -> DroidCam Video allows multiple apps.",
+    ]
+    for i, text in enumerate(lines):
+        cv2.putText(img, text, (35, h // 2 - 35 + i * 35), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 220, 255), 2)
+
+
+def run_preview(source: str, rotate_deg: int) -> None:
+    """Live DroidCam preview with manual focus sharpness score."""
+    print("Preview started. Adjust manual focus in DroidCam Client and watch Focus score peak.")
+    print("Controls: r = rotate 90 deg, q/ESC = quit")
+    with CameraStream(source, rotate_deg=rotate_deg) as cam:
+        while True:
+            ok, frame = cam.read()
+            if not ok or frame is None:
+                print("Stream ended.")
+                break
+
+            display = frame.copy()
+            if is_green_driver_frame(frame):
+                draw_green_warning(display)
+            else:
+                focus = compute_focus_score(frame)
+                hud = f"Source: {source} ({frame.shape[1]}x{frame.shape[0]}) | Focus score: {focus:.1f} | r:rotate  q:quit"
+                cv2.putText(display, hud, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
+
+            cv2.imshow("DroidCam Preview & Focus Meter", display)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            elif key == ord("r"):
+                cam.rotate_deg = (cam.rotate_deg + 90) % 360
+    cv2.destroyAllWindows()
+
+
+def run_lens_calibration(source: str, cols: int, rows: int, square_mm: float, rotate_deg: int) -> None:
+    """Capture multiple checkerboard angles and compute camera intrinsics + distortion."""
     CALIB_DIR.mkdir(parents=True, exist_ok=True)
     pattern_size = (cols, rows)
     objp = build_object_points(cols, rows, square_mm)
@@ -81,35 +119,48 @@ def run_lens_calibration(
     dist_coeffs: np.ndarray | None = None
     show_undistorted = False
 
-    cap = open_camera(camera_source, width, height)
     print(f"Lens calibration started (pattern={cols}x{rows}, square={square_mm} mm).")
-    print("Controls: SPACE = capture view (aim for 12-20 angles), c = calibrate & save, u = toggle undistort, q = quit")
+    print("Controls: SPACE = capture (aim for 12-15 views), c = calibrate & save, u = undistort, r = rotate, q = quit")
 
-    try:
+    with CameraStream(source, rotate_deg=rotate_deg) as cam:
         while True:
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                print("Failed to read frame from camera.")
+            ok, frame = cam.read()
+            if not ok or frame is None:
+                print("Failed to read frame.")
                 break
-            frame = rotate_frame(frame, rotate_deg)
-
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            found, corners = find_corners(gray, pattern_size)
 
             display = frame.copy()
-            if show_undistorted and camera_matrix is not None and dist_coeffs is not None:
-                display = cv2.undistort(display, camera_matrix, dist_coeffs)
-                cv2.putText(display, "UNDISTORTED PREVIEW", (15, 65), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 255), 2)
-            elif found and corners is not None:
-                cv2.drawChessboardCorners(display, pattern_size, corners, found)
+            green = is_green_driver_frame(frame)
+            found = False
+            corners = None
 
-            status = f"Captures: {len(obj_points)} | Board: {'OK' if found else 'not found'} | SPACE:capture  c:calibrate  q:quit"
-            cv2.putText(display, status, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0) if found else (0, 120, 255), 2)
+            if green:
+                draw_green_warning(display)
+            else:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                found, corners = find_corners(gray, pattern_size)
+                focus = compute_focus_score(gray)
+
+                if show_undistorted and camera_matrix is not None and dist_coeffs is not None:
+                    display = cv2.undistort(display, camera_matrix, dist_coeffs)
+                    cv2.putText(display, "UNDISTORTED PREVIEW", (14, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+                elif found and corners is not None:
+                    cv2.drawChessboardCorners(display, pattern_size, corners, found)
+
+                status = (
+                    f"Captures: {len(obj_points)} | Board: {'OK' if found else 'not found'} | "
+                    f"Focus: {focus:.0f} | SPACE:cap  c:save  r:rot  q:quit"
+                )
+                color = (0, 255, 0) if found else (0, 165, 255)
+                cv2.putText(display, status, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+
             cv2.imshow("Camera Lens Calibration", display)
-
             key = cv2.waitKey(1) & 0xFF
+
             if key in (ord("q"), 27):
                 break
+            elif key == ord("r"):
+                cam.rotate_deg = (cam.rotate_deg + 90) % 360
             elif key == ord(" ") and found and corners is not None:
                 obj_points.append(objp.copy())
                 img_points.append(corners)
@@ -118,9 +169,9 @@ def run_lens_calibration(
                 show_undistorted = not show_undistorted
             elif key == ord("c"):
                 if len(obj_points) < 6:
-                    print(f"Need at least 6 captures (currently {len(obj_points)}). Capture more angles first.")
+                    print(f"Need at least 6 captures (have {len(obj_points)}).")
                     continue
-                img_size = (gray.shape[1], gray.shape[0])
+                img_size = (frame.shape[1], frame.shape[0])
                 rms, camera_matrix, dist_coeffs, _, _ = cv2.calibrateCamera(
                     obj_points, img_points, img_size, None, None
                 )
@@ -150,29 +201,18 @@ def run_lens_calibration(
                     ),
                     encoding="utf-8",
                 )
-                print(f"Calibration complete! RMS reprojection error: {rms:.4f} px")
-                print(f"Saved to: {npz_path}")
+                print(f"Calibration complete! RMS error: {rms:.4f} px -> saved to {npz_path}")
                 show_undistorted = True
-    finally:
-        cap.release()
-        cv2.destroyAllWindows()
+
+    cv2.destroyAllWindows()
 
 
-def run_plane_calibration(
-    camera_source: str,
-    cols: int,
-    rows: int,
-    square_mm: float,
-    width: int | None,
-    height: int | None,
-    rotate_deg: int = 0,
-) -> None:
-    """Compute pixel-to-mm homography with the checkerboard lying flat on the work plane."""
+def run_plane_calibration(source: str, cols: int, rows: int, square_mm: float, rotate_deg: int) -> None:
+    """Compute pixel -> mm homography with checkerboard flat on the black A4 paper / tray."""
     CALIB_DIR.mkdir(parents=True, exist_ok=True)
     pattern_size = (cols, rows)
-    world_xy = build_object_points(cols, rows, square_mm)[:, :2]  # (N, 2) in mm
+    world_xy = build_object_points(cols, rows, square_mm)[:, :2]
 
-    # Load lens calibration if available so homography is computed on undistorted coordinates
     lens_npz = CALIB_DIR / "camera_calibration.npz"
     camera_matrix = None
     dist_coeffs = None
@@ -182,47 +222,50 @@ def run_plane_calibration(
         dist_coeffs = data["dist_coeffs"]
         print(f"Loaded lens calibration from {lens_npz}")
     else:
-        print("Warning: camera_calibration.npz not found. Proceeding without lens undistortion.")
+        print("Note: camera_calibration.npz not found — calibrating work-plane without lens undistortion.")
 
-    cap = open_camera(camera_source, width, height)
-    print(f"Work-plane calibration started (pattern={cols}x{rows}, square={square_mm} mm).")
-    print("Place the checkerboard FLAT on the black A4 paper / tray, then press SPACE to save.")
+    print("Place the 9x6 (20 mm) checkerboard FLAT on your black A4 paper, then press SPACE to save.")
 
-    try:
+    with CameraStream(source, rotate_deg=rotate_deg) as cam:
         while True:
-            ret, frame = cap.read()
-            if not ret or frame is None:
-                print("Failed to read frame from camera.")
+            ok, frame = cam.read()
+            if not ok or frame is None:
+                print("Failed to read frame.")
                 break
-            frame = rotate_frame(frame, rotate_deg)
 
             if camera_matrix is not None and dist_coeffs is not None:
                 frame = cv2.undistort(frame, camera_matrix, dist_coeffs)
 
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            found, corners = find_corners(gray, pattern_size)
-
             display = frame.copy()
-            if found and corners is not None:
-                cv2.drawChessboardCorners(display, pattern_size, corners, found)
+            found = False
+            corners = None
 
-            status = f"Board: {'OK - press SPACE to save plane' if found else 'not found'} | q:quit"
-            cv2.putText(display, status, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0) if found else (0, 120, 255), 2)
-            cv2.imshow("Work-Plane Calibration (Pixel -> mm)", display)
+            if is_green_driver_frame(frame):
+                draw_green_warning(display)
+            else:
+                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                found, corners = find_corners(gray, pattern_size)
+                if found and corners is not None:
+                    cv2.drawChessboardCorners(display, pattern_size, corners, found)
 
+                status = f"Board: {'OK - press SPACE to save' if found else 'not found'} | r:rot  q:quit"
+                cv2.putText(display, status, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0) if found else (0, 165, 255), 2)
+
+            cv2.imshow("Work-Plane Calibration (px -> mm)", display)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
+            elif key == ord("r"):
+                cam.rotate_deg = (cam.rotate_deg + 90) % 360
             elif key == ord(" ") and found and corners is not None:
                 img_xy = corners.reshape(-1, 2)
                 H, _ = cv2.findHomography(img_xy, world_xy, cv2.RANSAC, 3.0)
 
-                # Compute average mm/pixel scale along adjacent corners
                 pts_grid = img_xy.reshape(rows, cols, 2)
                 dx = np.linalg.norm(pts_grid[:, 1:, :] - pts_grid[:, :-1, :], axis=2)
                 dy = np.linalg.norm(pts_grid[1:, :, :] - pts_grid[:-1, :, :], axis=2)
-                avg_px_per_square = float(np.mean(np.concatenate([dx.ravel(), dy.ravel()])))
-                mm_per_pixel = square_mm / avg_px_per_square
+                avg_px = float(np.mean(np.concatenate([dx.ravel(), dy.ravel()])))
+                mm_per_pixel = square_mm / avg_px
 
                 npz_path = CALIB_DIR / "plane_calibration.npz"
                 json_path = CALIB_DIR / "plane_calibration.json"
@@ -246,40 +289,36 @@ def run_plane_calibration(
                     ),
                     encoding="utf-8",
                 )
-                print(f"Work-plane calibration saved to: {npz_path}")
-                print(f"Scale: {mm_per_pixel:.4f} mm/px ({1.0 / mm_per_pixel:.2f} px/mm)")
+                print(f"Saved work-plane calibration -> {npz_path} ({mm_per_pixel:.4f} mm/px)")
                 break
-    finally:
-        cap.release()
-        cv2.destroyAllWindows()
+
+    cv2.destroyAllWindows()
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Camera lens & work-plane calibration (9x6, 20 mm checkerboard).")
-    parser.add_argument("--mode", choices=["lens", "plane", "list"], default="lens", help="Calibration mode")
+    parser = argparse.ArgumentParser(description="DroidCam preview & 9x6 (20 mm) checkerboard calibration.")
+    parser.add_argument("--mode", choices=["preview", "lens", "plane"], default="preview", help="Mode to run")
     parser.add_argument(
-        "--camera",
+        "--source",
         type=str,
-        default="usb",
-        help="DroidCam USB ('usb'), Wi-Fi URL/IP (e.g. 192.168.1.50), or webcam index (e.g. 0)",
+        default=DEFAULT_SOURCE,
+        help="Camera source (default: 'DroidCam Video', or 'usb-http', URL, or index)",
     )
     parser.add_argument("--cols", type=int, default=DEFAULT_COLS, help="Inner corners horizontally (default: 9)")
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS, help="Inner corners vertically (default: 6)")
     parser.add_argument("--square-mm", type=float, default=DEFAULT_SQUARE_MM, help="Square size in mm (default: 20.0)")
-    parser.add_argument("--width", type=int, default=None, help="Optional capture width")
-    parser.add_argument("--height", type=int, default=None, help="Optional capture height")
-    parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="Rotate camera frame clockwise")
+    parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="Rotate frame clockwise")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    if args.mode == "list":
-        list_cameras()
+    if args.mode == "preview":
+        run_preview(args.source, args.rotate)
     elif args.mode == "lens":
-        run_lens_calibration(args.camera, args.cols, args.rows, args.square_mm, args.width, args.height, args.rotate)
+        run_lens_calibration(args.source, args.cols, args.rows, args.square_mm, args.rotate)
     elif args.mode == "plane":
-        run_plane_calibration(args.camera, args.cols, args.rows, args.square_mm, args.width, args.height, args.rotate)
+        run_plane_calibration(args.source, args.cols, args.rows, args.square_mm, args.rotate)
 
 
 if __name__ == "__main__":
