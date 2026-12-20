@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Test / build artifacts
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Large raw captures / trained weights (keep small test samples in data/samples/)
+data/raw/
+*.pt
+*.onnx
+*.mp4
+*.avi
