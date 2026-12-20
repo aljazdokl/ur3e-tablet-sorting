@@ -11,6 +11,7 @@ Key design choices for smooth, zero-delay 2560x1440 streaming:
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import threading
@@ -39,15 +40,62 @@ _DROIDCAM_ADB_PATHS = [
 _SHOWN_WINDOWS: dict[str, tuple[int, int]] = {}
 
 
+def _find_adb() -> str | None:
+    adb = shutil.which("adb")
+    if adb:
+        return adb
+    for candidate in _DROIDCAM_ADB_PATHS:
+        if candidate.exists():
+            return str(candidate)
+    return None
+
+
+def resolve_droidcam_control_url(control_url: str = DEFAULT_DROIDCAM_CONTROL_URL) -> str:
+    """Resolve the active DroidCam USB control URL.
+
+    DroidCam Client sometimes shifts its ADB port forward (e.g. 4747 -> 4748) after
+    reconnects. When using the default localhost URL, query `adb forward --list` to
+    find the active local port mapped to phone port 4747.
+    """
+    if control_url.rstrip("/") != DEFAULT_DROIDCAM_CONTROL_URL:
+        return control_url.rstrip("/")
+
+    adb = _find_adb()
+    if adb:
+        try:
+            proc = subprocess.run(
+                [adb, "forward", "--list"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                check=False,
+            )
+            matches = re.findall(r"tcp:(\d+)\s+tcp:4747\b", proc.stdout or "")
+            # Prefer the most recently added mapping (usually last line)
+            for local_port in reversed(matches):
+                candidate = f"http://127.0.0.1:{local_port}"
+                try:
+                    with urllib.request.urlopen(candidate + "/", timeout=1) as resp:
+                        if 200 <= resp.status < 400:
+                            return candidate
+                except Exception:
+                    continue
+        except Exception:
+            pass
+
+    return DEFAULT_DROIDCAM_CONTROL_URL
+
+
 def toggle_droidcam_flash(control_url: str = DEFAULT_DROIDCAM_CONTROL_URL) -> bool:
     """Toggle the phone's LED flash/torch via DroidCam's local USB/Wi-Fi HTTP API."""
-    url = control_url.rstrip("/") + "/v1/camera/torch_toggle"
+    base_url = resolve_droidcam_control_url(control_url)
+    url = base_url.rstrip("/") + "/v1/camera/torch_toggle"
     req = urllib.request.Request(url, method="PUT")
     try:
         with urllib.request.urlopen(req, timeout=2) as resp:
             return 200 <= resp.status < 300
     except urllib.error.HTTPError as exc:
-        print(f"[Flash] DroidCam returned HTTP {exc.code}: {exc.reason}")
+        print(f"[Flash] DroidCam returned HTTP {exc.code}: {exc.reason} ({url})")
         return False
     except Exception as exc:
         print(f"[Flash] Could not reach DroidCam at {url}: {exc}")
@@ -131,12 +179,7 @@ class FastUndistorter:
 
 
 def _ensure_adb_forward(port: int = 4747) -> None:
-    adb = shutil.which("adb")
-    if adb is None:
-        for candidate in _DROIDCAM_ADB_PATHS:
-            if candidate.exists():
-                adb = str(candidate)
-                break
+    adb = _find_adb()
     if adb:
         subprocess.run(
             [adb, "forward", f"tcp:{port}", f"tcp:{port}"],
