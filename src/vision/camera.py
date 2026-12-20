@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import av
@@ -26,6 +28,25 @@ import cv2
 import numpy as np
 
 DEFAULT_SOURCE = "DroidCam Video"
+DEFAULT_DROIDCAM_CONTROL_URL = "http://127.0.0.1:4747"
+
+
+def toggle_droidcam_flash(control_url: str = DEFAULT_DROIDCAM_CONTROL_URL) -> bool:
+    """Toggle the phone's LED flash/torch via DroidCam's local USB/Wi-Fi HTTP API.
+
+    Returns True if the command succeeded, False otherwise.
+    """
+    url = control_url.rstrip("/") + "/v1/camera/torch_toggle"
+    req = urllib.request.Request(url, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        print(f"[Flash] DroidCam returned HTTP {exc.code}: {exc.reason}")
+        return False
+    except Exception as exc:
+        print(f"[Flash] Could not reach DroidCam at {url}: {exc}")
+        return False
 
 _ROTATE_CODES = {
     90: cv2.ROTATE_90_CLOCKWISE,

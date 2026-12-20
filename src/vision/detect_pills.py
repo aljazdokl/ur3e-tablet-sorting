@@ -36,12 +36,14 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.vision.camera import (
+    DEFAULT_DROIDCAM_CONTROL_URL,
     DEFAULT_SOURCE,
     CameraStream,
     compute_focus_score,
     hud_scale,
     is_green_driver_frame,
     show_fitted,
+    toggle_droidcam_flash,
 )
 
 CALIB_DIR = PROJECT_ROOT / "data" / "calibration"
@@ -344,78 +346,88 @@ def generate_synthetic_test_image() -> tuple[np.ndarray, CalibrationData]:
     return img, CalibrationData(homography_px_to_mm=H, mm_per_pixel=mm_per_px)
 
 
-def run_live(source: str, min_area_px: float, rotate_deg: int) -> None:
+def run_live(source: str, min_area_px: float, rotate_deg: int, flash: bool, control_url: str) -> None:
     calib = load_calibration()
     print(
         f"Calibration loaded -> lens: {'YES' if calib.camera_matrix is not None else 'NO'}, "
         f"plane (mm): {'YES' if calib.homography_px_to_mm is not None else 'NO'}"
     )
-    print("Controls: t=Otsu/Adaptive | w=Watershed | m=mask | r=rotate 90 | s=save snapshot | q=quit")
+    print("Controls: f=flash | t=Otsu/Adaptive | w=Watershed | m=mask | r=rotate 90 | s=save snapshot | q=quit")
 
     use_adaptive = False
     use_watershed = True
     show_mask = False
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 
-    with CameraStream(source, rotate_deg=rotate_deg) as cam:
-        while True:
-            ok, frame = cam.read()
-            if not ok or frame is None:
-                break
+    flash_on = False
+    if flash:
+        flash_on = toggle_droidcam_flash(control_url)
 
-            if is_green_driver_frame(frame):
-                vis = frame.copy()
-                h, w = vis.shape[:2]
-                cv2.rectangle(vis, (20, h // 2 - 55), (w - 20, h // 2 + 55), (20, 20, 20), -1)
-                cv2.putText(
-                    vis,
-                    "DroidCam Video is outputting GREEN frames. Restart DroidCam Client (File -> Exit).",
-                    (35, h // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.62,
-                    (0, 220, 255),
-                    2,
-                )
-                mask = np.zeros(frame.shape[:2], dtype=np.uint8)
-                work = frame
-            else:
-                work, mask, detections = detect_pills(
-                    frame, calib, use_adaptive=use_adaptive, use_watershed=use_watershed, min_area_px=min_area_px
-                )
-                vis = draw_detections(work, detections)
-                focus = compute_focus_score(work)
-                tablets = sum(1 for d in detections if d.kind == "tablet")
-                capsules = sum(1 for d in detections if d.kind == "capsule")
-                fs, ft = hud_scale(vis)
-                hud = (
-                    f"Tablets: {tablets} | Capsules: {capsules} | Focus: {focus:.0f} | "
-                    f"Thresh: {'Adaptive' if use_adaptive else 'Otsu'} | WS: {'ON' if use_watershed else 'OFF'}"
-                )
-                cv2.putText(vis, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 255), ft)
+    try:
+        with CameraStream(source, rotate_deg=rotate_deg) as cam:
+            while True:
+                ok, frame = cam.read()
+                if not ok or frame is None:
+                    break
 
-            display = np.hstack([vis, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)]) if show_mask else vis
-            show_fitted("Pill & Capsule Detection", display, max_w=1600 if show_mask else 1280, max_h=820)
+                if is_green_driver_frame(frame):
+                    vis = frame.copy()
+                    h, w = vis.shape[:2]
+                    cv2.rectangle(vis, (20, h // 2 - 55), (w - 20, h // 2 + 55), (20, 20, 20), -1)
+                    cv2.putText(
+                        vis,
+                        "DroidCam Video is outputting GREEN frames. Restart DroidCam Client (File -> Exit).",
+                        (35, h // 2),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.62,
+                        (0, 220, 255),
+                        2,
+                    )
+                    mask = np.zeros(frame.shape[:2], dtype=np.uint8)
+                    work = frame
+                else:
+                    work, mask, detections = detect_pills(
+                        frame, calib, use_adaptive=use_adaptive, use_watershed=use_watershed, min_area_px=min_area_px
+                    )
+                    vis = draw_detections(work, detections)
+                    focus = compute_focus_score(work)
+                    tablets = sum(1 for d in detections if d.kind == "tablet")
+                    capsules = sum(1 for d in detections if d.kind == "capsule")
+                    fs, ft = hud_scale(vis)
+                    hud = (
+                        f"Tablets: {tablets} | Capsules: {capsules} | Focus: {focus:.0f} | "
+                        f"Thresh: {'Adaptive' if use_adaptive else 'Otsu'} | WS: {'ON' if use_watershed else 'OFF'} | f:flash"
+                    )
+                    cv2.putText(vis, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 255), ft)
 
-            key = cv2.waitKey(1) & 0xFF
-            if key in (ord("q"), 27):
-                break
-            elif key == ord("t"):
-                use_adaptive = not use_adaptive
-            elif key == ord("w"):
-                use_watershed = not use_watershed
-            elif key == ord("m"):
-                show_mask = not show_mask
-            elif key == ord("r"):
-                cam.rotate_deg = (cam.rotate_deg + 90) % 360
-            elif key == ord("s"):
-                ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-                raw_path = SAMPLES_DIR / f"capture_{ts}_raw.png"
-                ann_path = SAMPLES_DIR / f"capture_{ts}_detected.png"
-                cv2.imwrite(str(raw_path), work)
-                cv2.imwrite(str(ann_path), vis)
-                print(f"Saved snapshot: {raw_path.name} & {ann_path.name}")
+                display = np.hstack([vis, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)]) if show_mask else vis
+                show_fitted("Pill & Capsule Detection", display, max_w=1600 if show_mask else 1280, max_h=820)
 
-    cv2.destroyAllWindows()
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                elif key == ord("f"):
+                    if toggle_droidcam_flash(control_url):
+                        flash_on = not flash_on
+                elif key == ord("t"):
+                    use_adaptive = not use_adaptive
+                elif key == ord("w"):
+                    use_watershed = not use_watershed
+                elif key == ord("m"):
+                    show_mask = not show_mask
+                elif key == ord("r"):
+                    cam.rotate_deg = (cam.rotate_deg + 90) % 360
+                elif key == ord("s"):
+                    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+                    raw_path = SAMPLES_DIR / f"capture_{ts}_raw.png"
+                    ann_path = SAMPLES_DIR / f"capture_{ts}_detected.png"
+                    cv2.imwrite(str(raw_path), work)
+                    cv2.imwrite(str(ann_path), vis)
+                    print(f"Saved snapshot: {raw_path.name} & {ann_path.name}")
+    finally:
+        if flash_on:
+            toggle_droidcam_flash(control_url)
+        cv2.destroyAllWindows()
 
 
 def parse_args() -> argparse.Namespace:
@@ -431,6 +443,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--no-gui", action="store_true", help="Skip cv2.imshow (for headless tests)")
     parser.add_argument("--min-area", type=float, default=200.0, help="Minimum contour area in pixels")
     parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="Rotate frame clockwise")
+    parser.add_argument("--flash", action="store_true", help="Turn phone LED flash ON at startup (auto-off on exit)")
+    parser.add_argument(
+        "--droidcam-url",
+        type=str,
+        default=DEFAULT_DROIDCAM_CONTROL_URL,
+        help="DroidCam control URL for flash toggle (default: http://127.0.0.1:4747)",
+    )
     return parser.parse_args()
 
 
@@ -472,7 +491,7 @@ def main() -> None:
             cv2.destroyAllWindows()
         return
 
-    run_live(args.source, args.min_area, args.rotate)
+    run_live(args.source, args.min_area, args.rotate, args.flash, args.droidcam_url)
 
 
 if __name__ == "__main__":
