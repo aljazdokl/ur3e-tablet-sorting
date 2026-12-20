@@ -146,45 +146,89 @@ def preprocess(
     return work, blurred
 
 
-def _estimate_background_fast(gray: np.ndarray) -> np.ndarray:
+def _estimate_background_fast(img: np.ndarray) -> np.ndarray:
     """Fast illumination background estimate (downscale -> large Gaussian -> upscale).
 
-    Removes smooth lighting gradients and central flash hotspots while preserving pills/capsules.
+    Works on both 1-channel (mono) and 3-channel (BGR) images. Removes smooth lighting
+    gradients and central flash hotspots while preserving pills/capsules.
     """
-    h, w = gray.shape[:2]
+    h, w = img.shape[:2]
     ds = 4 if w >= 1000 else 2
-    small = cv2.resize(gray, (max(1, w // ds), max(1, h // ds)), interpolation=cv2.INTER_AREA)
+    small = cv2.resize(img, (max(1, w // ds), max(1, h // ds)), interpolation=cv2.INTER_AREA)
     sigma = max(14.0, small.shape[1] / 14.0)
     bg_small = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma, sigmaY=sigma)
     return cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
+def _hysteresis_threshold(signal: np.ndarray, high_thresh: int, low_ratio: float = 0.45) -> np.ndarray:
+    """Two-level hysteresis threshold: keep weak pixels only when connected to strong seeds.
+
+    Captures darker colored capsule halves (e.g. dark blue half attached to a white half)
+    without letting background noise appear on empty black paper.
+    """
+    low_thresh = max(6, int(round(high_thresh * low_ratio)))
+    _, strong = cv2.threshold(signal, high_thresh, 255, cv2.THRESH_BINARY)
+    _, weak = cv2.threshold(signal, low_thresh, 255, cv2.THRESH_BINARY)
+
+    num_labels, labels = cv2.connectedComponents(weak)
+    if num_labels <= 1:
+        return strong
+
+    # Keep every weak connected component that overlaps at least one strong seed pixel
+    seed_labels = np.unique(labels[strong > 0])
+    seed_labels = seed_labels[seed_labels > 0]
+    if seed_labels.size == 0:
+        return np.zeros_like(strong)
+
+    keep = np.isin(labels, seed_labels)
+    return np.uint8(keep) * 255
+
+
 def segment(
-    blurred: np.ndarray,
+    blurred_gray: np.ndarray,
+    frame_bgr: np.ndarray | None = None,
     mode: str = "bgsub",
     bgsub_thresh: int = 28,
     roi_box: tuple[int, int, int, int] | None = None,
 ) -> np.ndarray:
     """Step 2: Binarize pills/capsules on dark background and clean mask morphologically."""
-    h, w = blurred.shape[:2]
+    h, w = blurred_gray.shape[:2]
     if roi_box is not None:
         x0, y0, x1, y1 = roi_box
-        sub = blurred[y0:y1, x0:x1]
+        sub_gray = blurred_gray[y0:y1, x0:x1]
+        sub_bgr = frame_bgr[y0:y1, x0:x1] if (frame_bgr is not None and frame_bgr.ndim == 3) else None
     else:
         x0, y0, x1, y1 = 0, 0, w, h
-        sub = blurred
+        sub_gray = blurred_gray
+        sub_bgr = frame_bgr if (frame_bgr is not None and frame_bgr.ndim == 3) else None
 
     if mode == "bgsub":
-        bg = _estimate_background_fast(sub)
-        diff = cv2.subtract(sub, bg)
-        _, sub_mask = cv2.threshold(diff, bgsub_thresh, 255, cv2.THRESH_BINARY)
+        if sub_bgr is not None:
+            # Color-aware background contrast:
+            #   1) max positive channel lift (bright pills & bright colored channels vs. paper)
+            #   2) color saturation lift above neutral paper (catches dark blue/red/green
+            #      capsule halves while ignoring neutral dark shadows!)
+            blur_bgr = cv2.GaussianBlur(sub_bgr, (5, 5), 0)
+            bg_bgr = _estimate_background_fast(blur_bgr)
+            max_pos = np.max(cv2.subtract(blur_bgr, bg_bgr), axis=2)
+
+            sat_img = np.max(blur_bgr, axis=2) - np.min(blur_bgr, axis=2)
+            sat_bg = np.max(bg_bgr, axis=2) - np.min(bg_bgr, axis=2)
+            sat_diff = cv2.subtract(sat_img, sat_bg)
+
+            signal = np.maximum(max_pos, sat_diff)
+        else:
+            bg = _estimate_background_fast(sub_gray)
+            signal = cv2.subtract(sub_gray, bg)
+
+        sub_mask = _hysteresis_threshold(signal, high_thresh=bgsub_thresh, low_ratio=0.45)
     elif mode == "adaptive":
-        block = max(51, int(round(sub.shape[1] / 16)) | 1)
+        block = max(51, int(round(sub_gray.shape[1] / 16)) | 1)
         sub_mask = cv2.adaptiveThreshold(
-            sub, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block, -12
+            sub_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block, -12
         )
     else:  # "otsu"
-        _, sub_mask = cv2.threshold(sub, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        _, sub_mask = cv2.threshold(sub_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     # Scale morphology kernel gently with resolution so cleaning matches pill edge thickness
     k_size = 5 if w < 1500 else 7
@@ -344,7 +388,7 @@ def detect_pills(
     roi_box: tuple[int, int, int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[DetectedObject]]:
     work, blurred = preprocess(frame, calib, use_undistort=use_undistort)
-    mask = segment(blurred, mode=thresh_mode, bgsub_thresh=bgsub_thresh, roi_box=roi_box)
+    mask = segment(blurred, frame_bgr=work, mode=thresh_mode, bgsub_thresh=bgsub_thresh, roi_box=roi_box)
     if use_watershed:
         contours = separate_touching_objects(work, mask)
     else:
@@ -518,11 +562,34 @@ def run_live(
                     t_str = f"{thresh_mode}({bgsub_thresh})" if thresh_mode == "bgsub" else thresh_mode
                     roi_str = f"ROI:{int(roi_frac * 100)}%" if use_roi else "ROI:FULL"
 
+                    # Semi-transparent 2-line top HUD panel (Status + Key Legend)
+                    line_h = int(38 * fs)
+                    panel_h = line_h * 2 + int(16 * fs)
+                    overlay = vis.copy()
+                    cv2.rectangle(overlay, (0, 0), (vis.shape[1], panel_h), (18, 18, 18), -1)
+                    cv2.addWeighted(overlay, 0.75, vis, 0.25, 0, vis)
+
                     hud = (
                         f"Tablets:{tablets} | Capsules:{capsules} | Focus:{focus:.0f} | "
                         f"{undist_str} | Thresh:{t_str} | {roi_str} | WS:{'ON' if use_watershed else 'OFF'}"
                     )
-                    _draw_boxed_text(vis, hud, (16, int(40 * fs)), fs * 0.78, (0, 255, 255), max(1, ft - 1))
+                    legend = (
+                        "Keys: f:flash  u:undist  t:mode  [/]:thresh  o:ROI  +/-:size  "
+                        "w:WS  m:mask  r:rot  s:save  q:quit"
+                    )
+                    cv2.putText(
+                        vis, hud, (18, int(34 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs * 0.80, (0, 255, 255), ft, cv2.LINE_AA
+                    )
+                    cv2.putText(
+                        vis,
+                        legend,
+                        (18, int(34 * fs) + line_h),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        fs * 0.68,
+                        (220, 220, 220),
+                        max(1, ft - 1),
+                        cv2.LINE_AA,
+                    )
 
                 display = np.hstack([vis, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)]) if show_mask else vis
                 show_fitted("Pill & Capsule Detection", display, max_w=1600 if show_mask else 1280, max_h=820)
