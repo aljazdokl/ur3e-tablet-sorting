@@ -1,24 +1,19 @@
-"""Clean camera abstraction built for DroidCam Client ('DroidCam Video') on Windows.
+"""Low-latency camera abstraction built for DroidCam Client ('DroidCam Video') on Windows.
 
-Why PyAV DirectShow by name?
-  - OpenCV 5.1's CAP_DSHOW throws a C++ exception on 'DroidCam Video', and numeric
-    indices (0, 1, 2) can shift or accidentally open the laptop webcam / Iriun.
+Key design choices for smooth, zero-delay 2560x1440 streaming:
+  - Background grabber thread continuously drains incoming frames and keeps ONLY
+    the newest frame, preventing multi-second DirectShow buffer lag.
   - PyAV opens 'video=DroidCam Video' directly by exact Windows DirectShow device
-    name, so DroidCam Client stays running (letting you adjust manual focus live).
-
-Supported `--source` values:
-  - "DroidCam Video" (default) : DroidCam PC Client virtual camera via DirectShow
-  - Any other DirectShow camera name (e.g. "Integrated Camera")
-  - "usb-http"                 : Direct USB ADB stream (http://127.0.0.1:4747/video)
-                                 when DroidCam PC Client is closed
-  - "http://<ip>:4747/video"   : Direct Wi-Fi stream
-  - "0", "1", ...              : Standard OpenCV webcam index
+    name, avoiding OpenCV 5.1 CAP_DSHOW crashes and numeric index confusion.
+  - Precomputed undistortion remap maps (cv2.initUndistortRectifyMap + cv2.remap)
+    run ~5-10x faster than cv2.undistort() on high-resolution frames.
 """
 
 from __future__ import annotations
 
 import shutil
 import subprocess
+import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -29,24 +24,6 @@ import numpy as np
 
 DEFAULT_SOURCE = "DroidCam Video"
 DEFAULT_DROIDCAM_CONTROL_URL = "http://127.0.0.1:4747"
-
-
-def toggle_droidcam_flash(control_url: str = DEFAULT_DROIDCAM_CONTROL_URL) -> bool:
-    """Toggle the phone's LED flash/torch via DroidCam's local USB/Wi-Fi HTTP API.
-
-    Returns True if the command succeeded, False otherwise.
-    """
-    url = control_url.rstrip("/") + "/v1/camera/torch_toggle"
-    req = urllib.request.Request(url, method="PUT")
-    try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            return 200 <= resp.status < 300
-    except urllib.error.HTTPError as exc:
-        print(f"[Flash] DroidCam returned HTTP {exc.code}: {exc.reason}")
-        return False
-    except Exception as exc:
-        print(f"[Flash] Could not reach DroidCam at {url}: {exc}")
-        return False
 
 _ROTATE_CODES = {
     90: cv2.ROTATE_90_CLOCKWISE,
@@ -59,22 +36,37 @@ _DROIDCAM_ADB_PATHS = [
     Path(r"C:\Program Files (x86)\DroidCam\adb\adb.exe"),
 ]
 
-
 _SHOWN_WINDOWS: dict[str, tuple[int, int]] = {}
 
 
-def show_fitted(window_name: str, img: np.ndarray, max_w: int = 1280, max_h: int = 820) -> None:
-    """Display an image in a resizable window sized to fit comfortably on a 1080p screen.
+def toggle_droidcam_flash(control_url: str = DEFAULT_DROIDCAM_CONTROL_URL) -> bool:
+    """Toggle the phone's LED flash/torch via DroidCam's local USB/Wi-Fi HTTP API."""
+    url = control_url.rstrip("/") + "/v1/camera/torch_toggle"
+    req = urllib.request.Request(url, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return 200 <= resp.status < 300
+    except urllib.error.HTTPError as exc:
+        print(f"[Flash] DroidCam returned HTTP {exc.code}: {exc.reason}")
+        return False
+    except Exception as exc:
+        print(f"[Flash] Could not reach DroidCam at {url}: {exc}")
+        return False
 
-    Full native resolution is still used for calibration/detection; only the display window is scaled.
-    """
+
+def show_fitted(window_name: str, img: np.ndarray, max_w: int = 1280, max_h: int = 820) -> None:
+    """Display an image resized to fit a 1080p screen while keeping full-res processing."""
     h, w = img.shape[:2]
-    if _SHOWN_WINDOWS.get(window_name) != (w, h):
+    scale = min(max_w / w, max_h / h, 1.0)
+    disp_w, disp_h = max(1, int(w * scale)), max(1, int(h * scale))
+
+    disp = cv2.resize(img, (disp_w, disp_h), interpolation=cv2.INTER_LINEAR) if scale < 1.0 else img
+
+    if _SHOWN_WINDOWS.get(window_name) != (disp_w, disp_h):
         cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
-        scale = min(max_w / w, max_h / h, 1.0)
-        cv2.resizeWindow(window_name, max(1, int(w * scale)), max(1, int(h * scale)))
-        _SHOWN_WINDOWS[window_name] = (w, h)
-    cv2.imshow(window_name, img)
+        cv2.resizeWindow(window_name, disp_w, disp_h)
+        _SHOWN_WINDOWS[window_name] = (disp_w, disp_h)
+    cv2.imshow(window_name, disp)
 
 
 def hud_scale(frame: np.ndarray) -> tuple[float, int]:
@@ -90,9 +82,13 @@ def rotate_frame(frame: np.ndarray, rotate_deg: int = 0) -> np.ndarray:
     return cv2.rotate(frame, code) if code is not None else frame
 
 
-def compute_focus_score(frame: np.ndarray) -> float:
-    """Laplacian variance sharpness metric (higher = sharper manual focus)."""
+def compute_focus_score(frame: np.ndarray, max_width: int = 960) -> float:
+    """Fast Laplacian variance sharpness metric (higher = sharper manual focus)."""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+    h, w = gray.shape[:2]
+    if w > max_width:
+        scale = max_width / w
+        gray = cv2.resize(gray, (max_width, int(h * scale)), interpolation=cv2.INTER_AREA)
     return float(cv2.Laplacian(gray, cv2.CV_64F).var())
 
 
@@ -100,9 +96,38 @@ def is_green_driver_frame(frame: np.ndarray) -> bool:
     """True when DroidCam Video outputs an all-zero YUV frame (solid green BGR ~ [0, 135/77, 0])."""
     if frame.ndim != 3 or frame.shape[2] != 3:
         return False
-    b, g, r = frame.mean(axis=(0, 1))
-    b_std, g_std, r_std = frame.std(axis=(0, 1))
+    # Subsample for instant check on 1440p+ frames
+    sample = frame[::16, ::16]
+    b, g, r = sample.mean(axis=(0, 1))
+    b_std, g_std, r_std = sample.std(axis=(0, 1))
     return (b_std < 1.0 and g_std < 1.0 and r_std < 1.0) and b < 3.0 and r < 3.0 and 60.0 <= g <= 150.0
+
+
+class FastUndistorter:
+    """Caches cv2.initUndistortRectifyMap per frame size for 5-10x faster undistortion."""
+
+    def __init__(self, camera_matrix: np.ndarray | None, dist_coeffs: np.ndarray | None) -> None:
+        self.camera_matrix = camera_matrix
+        self.dist_coeffs = dist_coeffs
+        self._size: tuple[int, int] | None = None
+        self._map1: np.ndarray | None = None
+        self._map2: np.ndarray | None = None
+
+    def update(self, camera_matrix: np.ndarray, dist_coeffs: np.ndarray) -> None:
+        self.camera_matrix = camera_matrix
+        self.dist_coeffs = dist_coeffs
+        self._size = None
+
+    def apply(self, frame: np.ndarray) -> np.ndarray:
+        if self.camera_matrix is None or self.dist_coeffs is None:
+            return frame
+        h, w = frame.shape[:2]
+        if self._size != (w, h):
+            self._map1, self._map2 = cv2.initUndistortRectifyMap(
+                self.camera_matrix, self.dist_coeffs, None, self.camera_matrix, (w, h), cv2.CV_16SC2
+            )
+            self._size = (w, h)
+        return cv2.remap(frame, self._map1, self._map2, cv2.INTER_LINEAR)
 
 
 def _ensure_adb_forward(port: int = 4747) -> None:
@@ -122,7 +147,7 @@ def _ensure_adb_forward(port: int = 4747) -> None:
 
 
 class CameraStream:
-    """Unified camera reader supporting DroidCam Video (DirectShow by name), HTTP, or OpenCV index."""
+    """Low-latency threaded camera reader that always returns the latest frame (drops stale frames)."""
 
     def __init__(self, source: str = DEFAULT_SOURCE, rotate_deg: int = 0) -> None:
         self.source = source.strip()
@@ -130,17 +155,24 @@ class CameraStream:
         self._av_container: av.container.InputContainer | None = None
         self._av_frames = None
         self._cv_cap: cv2.VideoCapture | None = None
+
+        self._lock = threading.Lock()
+        self._new_frame_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._latest_frame: np.ndarray | None = None
+        self._ended = False
+        self._thread: threading.Thread | None = None
+
         self._open()
+        self._start_grabber()
 
     def _open(self) -> None:
         src = self.source
 
-        # Mode 1: Direct USB HTTP stream (when DroidCam PC Client is closed)
         if src.lower() == "usb-http":
             _ensure_adb_forward(4747)
             src = "http://127.0.0.1:4747/video"
 
-        # Mode 2: HTTP / RTSP stream
         if src.startswith(("http://", "https://", "rtsp://")):
             cap = cv2.VideoCapture(src, cv2.CAP_FFMPEG)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -153,7 +185,6 @@ class CameraStream:
             print(f"[Camera] Opened network stream: {src}")
             return
 
-        # Mode 3: Numeric OpenCV webcam index
         if src.isdigit():
             idx = int(src)
             for backend_name, backend in [("DSHOW", cv2.CAP_DSHOW), ("MSMF", cv2.CAP_MSMF), ("AUTO", cv2.CAP_ANY)]:
@@ -168,17 +199,20 @@ class CameraStream:
                 cap.release()
             raise RuntimeError(f"Could not open webcam index {idx}.")
 
-        # Mode 4: DirectShow device by exact name (default: "DroidCam Video")
         dshow_target = src if src.startswith("video=") else f"video={src}"
         try:
             self._av_container = av.open(
                 dshow_target,
                 format="dshow",
-                options={"rtbufsize": "50M"},
+                options={
+                    "rtbufsize": "16M",
+                    "fflags": "nobuffer",
+                    "flags": "low_delay",
+                },
             )
             self._av_frames = self._av_container.decode(video=0)
             stream = self._av_container.streams.video[0]
-            print(f"[Camera] Opened DirectShow device '{src}' ({stream.width}x{stream.height})")
+            print(f"[Camera] Opened DirectShow device '{src}' ({stream.width}x{stream.height}, low-latency thread)")
         except Exception as exc:
             raise RuntimeError(
                 f"Could not open DirectShow device '{src}'.\n"
@@ -186,28 +220,57 @@ class CameraStream:
                 f"Underlying error: {exc}"
             ) from exc
 
-    def read(self) -> tuple[bool, np.ndarray | None]:
-        """Grab the next BGR frame."""
+    def _grab_raw(self) -> tuple[bool, np.ndarray | None]:
         if self._av_frames is not None:
             try:
                 av_frame = next(self._av_frames)
-                frame = av_frame.to_ndarray(format="bgr24")
-            except StopIteration:
-                return False, None
+                return True, av_frame.to_ndarray(format="bgr24")
             except Exception:
                 return False, None
-        elif self._cv_cap is not None:
+        if self._cv_cap is not None:
             ok, frame = self._cv_cap.read()
-            if not ok or frame is None:
-                return False, None
-        else:
-            return False, None
+            return (True, frame) if (ok and frame is not None) else (False, None)
+        return False, None
 
+    def _grabber_loop(self) -> None:
+        while not self._stop_event.is_set():
+            ok, frame = self._grab_raw()
+            if not ok or frame is None:
+                with self._lock:
+                    self._ended = True
+                self._new_frame_event.set()
+                break
+            with self._lock:
+                self._latest_frame = frame
+            self._new_frame_event.set()
+
+    def _start_grabber(self) -> None:
+        self._thread = threading.Thread(target=self._grabber_loop, daemon=True)
+        self._thread.start()
+
+    def read(self, timeout: float = 2.0) -> tuple[bool, np.ndarray | None]:
+        """Return the single newest BGR frame (dropping any older buffered frames)."""
+        if not self._new_frame_event.wait(timeout=timeout):
+            return False, None
+        self._new_frame_event.clear()
+
+        with self._lock:
+            if self._ended and self._latest_frame is None:
+                return False, None
+            frame = self._latest_frame
+            self._latest_frame = None
+
+        if frame is None:
+            return False, None
         if self.rotate_deg:
             frame = rotate_frame(frame, self.rotate_deg)
         return True, frame
 
     def close(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.5)
+            self._thread = None
         if self._av_container is not None:
             try:
                 self._av_container.close()

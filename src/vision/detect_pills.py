@@ -39,6 +39,7 @@ from src.vision.camera import (
     DEFAULT_DROIDCAM_CONTROL_URL,
     DEFAULT_SOURCE,
     CameraStream,
+    FastUndistorter,
     compute_focus_score,
     hud_scale,
     is_green_driver_frame,
@@ -76,6 +77,7 @@ class CalibrationData:
     dist_coeffs: np.ndarray | None = None
     homography_px_to_mm: np.ndarray | None = None
     mm_per_pixel: float | None = None
+    undistorter: FastUndistorter | None = None
 
 
 def load_calibration(calib_dir: Path = CALIB_DIR) -> CalibrationData:
@@ -86,6 +88,7 @@ def load_calibration(calib_dir: Path = CALIB_DIR) -> CalibrationData:
         data = np.load(lens_path)
         calib.camera_matrix = data["camera_matrix"]
         calib.dist_coeffs = data["dist_coeffs"]
+        calib.undistorter = FastUndistorter(calib.camera_matrix, calib.dist_coeffs)
 
     plane_path = calib_dir / "plane_calibration.npz"
     if plane_path.exists():
@@ -117,10 +120,14 @@ def classify_size_mm(kind: str, length_mm: float, width_mm: float) -> str:
 
 
 def preprocess(frame: np.ndarray, calib: CalibrationData, blur_ksize: int = 5) -> tuple[np.ndarray, np.ndarray]:
-    """Step 1: Undistort (if calibrated), convert to grayscale, and apply Gaussian blur."""
-    work = frame
-    if calib.camera_matrix is not None and calib.dist_coeffs is not None:
-        work = cv2.undistort(work, calib.camera_matrix, calib.dist_coeffs)
+    """Step 1: Fast undistort (if calibrated), convert to grayscale, and apply Gaussian blur."""
+    if calib.undistorter is not None:
+        work = calib.undistorter.apply(frame)
+    elif calib.camera_matrix is not None and calib.dist_coeffs is not None:
+        calib.undistorter = FastUndistorter(calib.camera_matrix, calib.dist_coeffs)
+        work = calib.undistorter.apply(frame)
+    else:
+        work = frame
 
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY) if work.ndim == 3 else work.copy()
     k = blur_ksize if blur_ksize % 2 == 1 else blur_ksize + 1

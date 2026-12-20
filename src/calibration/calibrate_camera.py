@@ -39,6 +39,7 @@ from src.vision.camera import (
     DEFAULT_DROIDCAM_CONTROL_URL,
     DEFAULT_SOURCE,
     CameraStream,
+    FastUndistorter,
     compute_focus_score,
     hud_scale,
     is_green_driver_frame,
@@ -59,14 +60,27 @@ def build_object_points(cols: int, rows: int, square_mm: float) -> np.ndarray:
     return objp
 
 
-def find_corners(gray: np.ndarray, pattern_size: tuple[int, int]) -> tuple[bool, np.ndarray | None]:
-    """Find checkerboard inner corners with sub-pixel refinement."""
+def find_corners(
+    gray: np.ndarray, pattern_size: tuple[int, int], detect_max_width: int = 960
+) -> tuple[bool, np.ndarray | None]:
+    """Fast checkerboard detection (downscaled search + full-resolution sub-pixel refinement)."""
+    h, w = gray.shape[:2]
+    scale = min(1.0, detect_max_width / w)
+    search_img = cv2.resize(gray, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA) if scale < 1.0 else gray
+
     flags = cv2.CALIB_CB_ADAPTIVE_THRESH | cv2.CALIB_CB_NORMALIZE_IMAGE | cv2.CALIB_CB_FAST_CHECK
-    found, corners = cv2.findChessboardCorners(gray, pattern_size, flags)
+    found, corners = cv2.findChessboardCorners(search_img, pattern_size, flags)
     if not found:
         return False, None
+
+    if scale < 1.0:
+        corners = corners / np.float32(scale)
+
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.001)
-    refined = cv2.cornerSubPix(gray, corners, (11, 11), (-1, -1), criteria)
+    win = max(11, int(round(11 / scale)))
+    if win % 2 == 0:
+        win += 1
+    refined = cv2.cornerSubPix(gray, corners, (win, win), (-1, -1), criteria)
     return True, refined
 
 
@@ -138,6 +152,7 @@ def run_lens_calibration(
     img_points: list[np.ndarray] = []
     camera_matrix: np.ndarray | None = None
     dist_coeffs: np.ndarray | None = None
+    undistorter = FastUndistorter(None, None)
     show_undistorted = False
 
     print(f"Lens calibration started (pattern={cols}x{rows}, square={square_mm} mm).")
@@ -169,7 +184,7 @@ def run_lens_calibration(
 
                     fs, ft = hud_scale(display)
                     if show_undistorted and camera_matrix is not None and dist_coeffs is not None:
-                        display = cv2.undistort(display, camera_matrix, dist_coeffs)
+                        display = undistorter.apply(display)
                         cv2.putText(display, "UNDISTORTED PREVIEW", (20, int(95 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 255), ft)
                     elif found and corners is not None:
                         cv2.drawChessboardCorners(display, pattern_size, corners, found)
@@ -205,6 +220,7 @@ def run_lens_calibration(
                     rms, camera_matrix, dist_coeffs, _, _ = cv2.calibrateCamera(
                         obj_points, img_points, img_size, None, None
                     )
+                    undistorter.update(camera_matrix, dist_coeffs)
                     npz_path = CALIB_DIR / "camera_calibration.npz"
                     json_path = CALIB_DIR / "camera_calibration.json"
                     np.savez(
@@ -257,6 +273,7 @@ def run_plane_calibration(
         print(f"Loaded lens calibration from {lens_npz}")
     else:
         print("Note: camera_calibration.npz not found — calibrating work-plane without lens undistortion.")
+    undistorter = FastUndistorter(camera_matrix, dist_coeffs)
 
     print("Place the 9x6 (20 mm) checkerboard FLAT on your black A4 paper, then press SPACE to save (f = flash).")
 
@@ -272,8 +289,7 @@ def run_plane_calibration(
                     print("Failed to read frame.")
                     break
 
-                if camera_matrix is not None and dist_coeffs is not None:
-                    frame = cv2.undistort(frame, camera_matrix, dist_coeffs)
+                frame = undistorter.apply(frame)
 
                 display = frame.copy()
                 found = False
