@@ -8,8 +8,8 @@ Implements the 5-step classical computer vision pipeline:
   5. Classification (tablet vs. capsule + optional mm conversion via homography)
 
 Usage:
-  Live webcam (DroidCam virtual webcam OR Wi-Fi/USB IP stream):
-    python src/vision/detect_pills.py --camera 1
+  Live webcam (DroidCam over USB, Wi-Fi stream, or webcam index):
+    python src/vision/detect_pills.py --camera usb
     python src/vision/detect_pills.py --camera http://192.168.1.50:4747/video
 
   Static image:
@@ -438,8 +438,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--camera",
         type=str,
-        default="0",
-        help="Camera index (e.g. 0, 1) OR DroidCam URL/IP (e.g. http://192.168.1.50:4747/video)",
+        default="usb",
+        help="DroidCam USB ('usb'), Wi-Fi URL/IP (e.g. 192.168.1.50), or webcam index (e.g. 0)",
     )
     parser.add_argument("--image", type=Path, default=None, help="Run on a static image file instead of webcam")
     parser.add_argument("--synthetic", action="store_true", help="Run self-test on a synthetic test scene")

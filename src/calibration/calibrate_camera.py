@@ -5,11 +5,11 @@ Usage:
        python src/calibration/calibrate_camera.py --mode list
 
   1) Lens calibration (intrinsics + distortion):
-       python src/calibration/calibrate_camera.py --mode lens --camera 1
+       python src/calibration/calibrate_camera.py --mode lens --camera usb
        python src/calibration/calibrate_camera.py --mode lens --camera http://192.168.1.50:4747/video
 
   2) Work-plane calibration (pixel -> mm homography on black A4 / tray):
-       python src/calibration/calibrate_camera.py --mode plane --camera 1
+       python src/calibration/calibrate_camera.py --mode plane --camera usb
        python src/calibration/calibrate_camera.py --mode plane --camera http://192.168.1.50:4747/video
 
 Controls in preview window:
@@ -260,8 +260,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--camera",
         type=str,
-        default="0",
-        help="Camera index (e.g. 0, 1) OR DroidCam URL/IP (e.g. http://192.168.1.50:4747/video)",
+        default="usb",
+        help="DroidCam USB ('usb'), Wi-Fi URL/IP (e.g. 192.168.1.50), or webcam index (e.g. 0)",
     )
     parser.add_argument("--cols", type=int, default=DEFAULT_COLS, help="Inner corners horizontally (default: 9)")
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS, help="Inner corners vertically (default: 6)")
