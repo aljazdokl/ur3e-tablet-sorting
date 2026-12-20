@@ -1,17 +1,22 @@
 """Real-time pill & capsule detection (position X/Y, dimensions, orientation).
 
-Built from scratch for DroidCam Client ('DroidCam Video'), static images, or synthetic self-test.
+Built for DroidCam Client ('DroidCam Video'), static images, or synthetic self-test.
 
 Pipeline:
   1. Preprocessing (optional lens undistortion, grayscale, Gaussian blur)
-  2. Segmentation (Otsu or Adaptive thresholding + morphological open/close)
+  2. Segmentation:
+       - "bgsub" (default): Illumination-invariant background subtraction (removes flash
+         hotspot glow & uneven lighting, works even when pills cover < 1% of the frame,
+         and captures darker colored capsule halves)
+       - "adaptive": Local adaptive threshold
+       - "otsu": Classic Otsu threshold (useful for thesis comparison)
   3. Touching-object separation (per-component Distance Transform + Watershed)
   4. Contour analysis (centroid X/Y, minAreaRect length/width/angle, circularity)
-  5. Classification (tablet vs. capsule + mm conversion via homography)
+  5. Classification (tablet vs. capsule + mm conversion via homography + size filtering)
 
 Usage:
   Live DroidCam Client ('DroidCam Video'):
-    python src/vision/detect_pills.py
+    python src/vision/detect_pills.py --flash
 
   Static image:
     python src/vision/detect_pills.py --image data/samples/capture.png
@@ -41,6 +46,7 @@ from src.vision.camera import (
     CameraStream,
     FastUndistorter,
     compute_focus_score,
+    compute_roi_box,
     hud_scale,
     is_green_driver_frame,
     show_fitted,
@@ -49,6 +55,7 @@ from src.vision.camera import (
 
 CALIB_DIR = PROJECT_ROOT / "data" / "calibration"
 SAMPLES_DIR = PROJECT_ROOT / "data" / "samples"
+THRESH_MODES = ("bgsub", "adaptive", "otsu")
 
 
 @dataclass
@@ -139,19 +146,57 @@ def preprocess(
     return work, blurred
 
 
-def segment(blurred: np.ndarray, use_adaptive: bool = False) -> np.ndarray:
-    """Step 2: Binarize bright pills on black background + morphological cleanup."""
-    if use_adaptive:
-        mask = cv2.adaptiveThreshold(
-            blurred, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 51, -10
-        )
-    else:
-        _, mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+def _estimate_background_fast(gray: np.ndarray) -> np.ndarray:
+    """Fast illumination background estimate (downscale -> large Gaussian -> upscale).
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=2)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=2)
-    return mask
+    Removes smooth lighting gradients and central flash hotspots while preserving pills/capsules.
+    """
+    h, w = gray.shape[:2]
+    ds = 4 if w >= 1000 else 2
+    small = cv2.resize(gray, (max(1, w // ds), max(1, h // ds)), interpolation=cv2.INTER_AREA)
+    sigma = max(14.0, small.shape[1] / 14.0)
+    bg_small = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma, sigmaY=sigma)
+    return cv2.resize(bg_small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def segment(
+    blurred: np.ndarray,
+    mode: str = "bgsub",
+    bgsub_thresh: int = 28,
+    roi_box: tuple[int, int, int, int] | None = None,
+) -> np.ndarray:
+    """Step 2: Binarize pills/capsules on dark background and clean mask morphologically."""
+    h, w = blurred.shape[:2]
+    if roi_box is not None:
+        x0, y0, x1, y1 = roi_box
+        sub = blurred[y0:y1, x0:x1]
+    else:
+        x0, y0, x1, y1 = 0, 0, w, h
+        sub = blurred
+
+    if mode == "bgsub":
+        bg = _estimate_background_fast(sub)
+        diff = cv2.subtract(sub, bg)
+        _, sub_mask = cv2.threshold(diff, bgsub_thresh, 255, cv2.THRESH_BINARY)
+    elif mode == "adaptive":
+        block = max(51, int(round(sub.shape[1] / 16)) | 1)
+        sub_mask = cv2.adaptiveThreshold(
+            sub, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, block, -12
+        )
+    else:  # "otsu"
+        _, sub_mask = cv2.threshold(sub, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    # Scale morphology kernel gently with resolution so cleaning matches pill edge thickness
+    k_size = 5 if w < 1500 else 7
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+    sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, kernel, iterations=2)
+    sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_CLOSE, kernel, iterations=2)
+
+    if roi_box is not None:
+        mask = np.zeros((h, w), dtype=np.uint8)
+        mask[y0:y1, x0:x1] = sub_mask
+        return mask
+    return sub_mask
 
 
 def separate_touching_objects(
@@ -209,8 +254,10 @@ def analyze_contours(
     contours: list[np.ndarray],
     calib: CalibrationData,
     min_area_px: float = 200.0,
+    min_size_mm: float = 4.0,
+    max_size_mm: float = 35.0,
 ) -> list[DetectedObject]:
-    """Steps 4 & 5: Extract centroid, dimensions, orientation, and classify tablet vs. capsule."""
+    """Steps 4 & 5: Extract centroid, dimensions, orientation, filter impossible sizes, classify."""
     results: list[DetectedObject] = []
     obj_id = 1
 
@@ -254,6 +301,9 @@ def analyze_contours(
         if calib.mm_per_pixel is not None:
             length_mm = length_px * calib.mm_per_pixel
             width_mm = width_px * calib.mm_per_pixel
+            # Reject dust specks or huge non-pill objects (hands, paper edges)
+            if width_mm < min_size_mm or length_mm > max_size_mm:
+                continue
             size_class = classify_size_mm(kind, length_mm, width_mm)
         else:
             size_class = kind
@@ -286,13 +336,15 @@ def analyze_contours(
 def detect_pills(
     frame: np.ndarray,
     calib: CalibrationData,
-    use_adaptive: bool = False,
+    thresh_mode: str = "bgsub",
+    bgsub_thresh: int = 28,
     use_watershed: bool = True,
     min_area_px: float = 200.0,
     use_undistort: bool = True,
+    roi_box: tuple[int, int, int, int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, list[DetectedObject]]:
     work, blurred = preprocess(frame, calib, use_undistort=use_undistort)
-    mask = segment(blurred, use_adaptive=use_adaptive)
+    mask = segment(blurred, mode=thresh_mode, bgsub_thresh=bgsub_thresh, roi_box=roi_box)
     if use_watershed:
         contours = separate_touching_objects(work, mask)
     else:
@@ -302,16 +354,41 @@ def detect_pills(
     return work, mask, detections
 
 
+def _draw_boxed_text(
+    img: np.ndarray,
+    text: str,
+    org: tuple[int, int],
+    font_scale: float,
+    text_color: tuple[int, int, int],
+    thickness: int,
+    bg_color: tuple[int, int, int] = (15, 15, 15),
+) -> None:
+    """Draw high-contrast text inside a dark solid box so it stays readable over white pills."""
+    (tw, th), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, font_scale, thickness)
+    pad = max(3, int(round(4 * font_scale)))
+    x, y = org
+    # Clamp box inside frame boundaries
+    h, w = img.shape[:2]
+    x = max(pad, min(w - tw - pad - 1, x))
+    y = max(th + pad, min(h - baseline - pad - 1, y))
+
+    cv2.rectangle(img, (x - pad, y - th - pad), (x + tw + pad, y + baseline + pad), bg_color, -1)
+    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_color, thickness, cv2.LINE_AA)
+
+
 def draw_detections(frame: np.ndarray, detections: list[DetectedObject]) -> np.ndarray:
+    """Draw contours, centroids, capsule orientation axes, and high-contrast boxed labels."""
     vis = frame.copy() if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
     k = max(1.0, vis.shape[0] / 720.0)
     line_t = max(2, int(round(2 * k)))
-    font_s = 0.45 * k
-    sub_s = 0.42 * k
-    font_t = max(1, int(round(1.2 * k)))
+    font_s = 0.48 * k
+    sub_s = 0.44 * k
+    font_t = max(1, int(round(1.4 * k)))
 
     for obj in detections:
-        color = (0, 220, 0) if obj.kind == "tablet" else (255, 160, 0)
+        color = (0, 230, 80) if obj.kind == "tablet" else (255, 190, 0)
+        sub_color = (0, 255, 255)  # bright yellow on dark pill-box (never white-on-white)
+
         cv2.drawContours(vis, [obj.contour], -1, color, line_t)
         cx, cy = int(round(obj.cx_px)), int(round(obj.cy_px))
         cv2.circle(vis, (cx, cy), max(4, int(round(4 * k))), (0, 0, 255), -1)
@@ -333,9 +410,12 @@ def draw_detections(frame: np.ndarray, detections: list[DetectedObject]) -> np.n
                 f" {obj.angle_deg:.0f}deg" if obj.kind == "capsule" else ""
             )
 
-        off_x = int(round(45 * k))
-        cv2.putText(vis, label, (cx - off_x, cy - int(round(12 * k))), cv2.FONT_HERSHEY_SIMPLEX, font_s, color, font_t, cv2.LINE_AA)
-        cv2.putText(vis, sub, (cx - off_x, cy + int(round(18 * k))), cv2.FONT_HERSHEY_SIMPLEX, sub_s, (230, 230, 230), font_t, cv2.LINE_AA)
+        # Place labels cleanly above and below the contour bounding box (not on top of the white pill)
+        bx, by, bw, bh = cv2.boundingRect(obj.contour)
+        gap = max(8, int(round(10 * k)))
+        _draw_boxed_text(vis, label, (bx, by - gap), font_s, color, font_t)
+        _draw_boxed_text(vis, sub, (bx, by + bh + int(round(20 * k))), sub_s, sub_color, font_t)
+
     return vis
 
 
@@ -358,18 +438,30 @@ def generate_synthetic_test_image() -> tuple[np.ndarray, CalibrationData]:
     return img, CalibrationData(homography_px_to_mm=H, mm_per_pixel=mm_per_px)
 
 
-def run_live(source: str, min_area_px: float, rotate_deg: int, flash: bool, control_url: str) -> None:
+def run_live(
+    source: str,
+    min_area_px: float,
+    rotate_deg: int,
+    flash: bool,
+    control_url: str,
+    bgsub_thresh: int,
+    roi_frac: float,
+) -> None:
     calib = load_calibration()
     print(
         f"Calibration loaded -> lens: {'YES' if calib.camera_matrix is not None else 'NO'}, "
         f"plane (mm): {'YES' if calib.homography_px_to_mm is not None else 'NO'}"
     )
-    print("Controls: f=flash | u=undistort | t=Otsu/Adaptive | w=Watershed | m=mask | r=rotate 90 | s=save | q=quit")
+    print(
+        "Controls: f=flash | u=undistort | t=bgsub/adaptive/otsu | [/]=thresh | "
+        "o=ROI on/off | +/-=ROI size | w=Watershed | m=mask | r=rotate | s=save | q=quit"
+    )
 
     has_lens = calib.camera_matrix is not None
     use_undistort = has_lens
-    use_adaptive = False
+    thresh_idx = 0  # default: "bgsub"
     use_watershed = True
+    use_roi = True
     show_mask = False
     SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -400,26 +492,37 @@ def run_live(source: str, min_area_px: float, rotate_deg: int, flash: bool, cont
                     mask = np.zeros(frame.shape[:2], dtype=np.uint8)
                     work = frame
                 else:
+                    roi_box = compute_roi_box(frame.shape, roi_frac) if use_roi else None
+                    thresh_mode = THRESH_MODES[thresh_idx]
                     work, mask, detections = detect_pills(
                         frame,
                         calib,
-                        use_adaptive=use_adaptive,
+                        thresh_mode=thresh_mode,
+                        bgsub_thresh=bgsub_thresh,
                         use_watershed=use_watershed,
                         min_area_px=min_area_px,
                         use_undistort=use_undistort,
+                        roi_box=roi_box,
                     )
                     vis = draw_detections(work, detections)
+                    fs, ft = hud_scale(vis)
+
+                    if roi_box is not None:
+                        x0, y0, x1, y1 = roi_box
+                        cv2.rectangle(vis, (x0, y0), (x1, y1), (255, 255, 0), max(2, ft - 1))
+
                     focus = compute_focus_score(work)
                     tablets = sum(1 for d in detections if d.kind == "tablet")
                     capsules = sum(1 for d in detections if d.kind == "capsule")
-                    fs, ft = hud_scale(vis)
                     undist_str = f"Undist:{'ON' if use_undistort else 'OFF'}" if has_lens else "Undist:N/A"
+                    t_str = f"{thresh_mode}({bgsub_thresh})" if thresh_mode == "bgsub" else thresh_mode
+                    roi_str = f"ROI:{int(roi_frac * 100)}%" if use_roi else "ROI:FULL"
+
                     hud = (
-                        f"Tablets: {tablets} | Capsules: {capsules} | Focus: {focus:.0f} | "
-                        f"{undist_str} | Thresh: {'Adaptive' if use_adaptive else 'Otsu'} | "
-                        f"WS: {'ON' if use_watershed else 'OFF'} | f:flash u:undist"
+                        f"Tablets:{tablets} | Capsules:{capsules} | Focus:{focus:.0f} | "
+                        f"{undist_str} | Thresh:{t_str} | {roi_str} | WS:{'ON' if use_watershed else 'OFF'}"
                     )
-                    cv2.putText(vis, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs * 0.85, (0, 255, 255), ft)
+                    _draw_boxed_text(vis, hud, (16, int(40 * fs)), fs * 0.78, (0, 255, 255), max(1, ft - 1))
 
                 display = np.hstack([vis, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)]) if show_mask else vis
                 show_fitted("Pill & Capsule Detection", display, max_w=1600 if show_mask else 1280, max_h=820)
@@ -436,7 +539,17 @@ def run_live(source: str, min_area_px: float, rotate_deg: int, flash: bool, cont
                     else:
                         print("No camera_calibration.npz loaded — run '--mode lens' first.")
                 elif key == ord("t"):
-                    use_adaptive = not use_adaptive
+                    thresh_idx = (thresh_idx + 1) % len(THRESH_MODES)
+                elif key == ord("["):
+                    bgsub_thresh = max(8, bgsub_thresh - 3)
+                elif key == ord("]"):
+                    bgsub_thresh = min(150, bgsub_thresh + 3)
+                elif key == ord("o"):
+                    use_roi = not use_roi
+                elif key in (ord("+"), ord("=")):
+                    roi_frac = min(0.95, roi_frac + 0.05)
+                elif key in (ord("-"), ord("_")):
+                    roi_frac = max(0.25, roi_frac - 0.05)
                 elif key == ord("w"):
                     use_watershed = not use_watershed
                 elif key == ord("m"):
@@ -468,6 +581,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--synthetic", action="store_true", help="Run synthetic self-test")
     parser.add_argument("--no-gui", action="store_true", help="Skip cv2.imshow (for headless tests)")
     parser.add_argument("--min-area", type=float, default=200.0, help="Minimum contour area in pixels")
+    parser.add_argument("--thresh", type=int, default=28, help="Background-subtraction contrast threshold (default: 28)")
+    parser.add_argument("--roi", type=float, default=0.68, help="Centered ROI box fraction of frame (default: 0.68)")
     parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="Rotate frame clockwise")
     parser.add_argument("--flash", action="store_true", help="Turn phone LED flash ON at startup (auto-off on exit)")
     parser.add_argument(
@@ -484,7 +599,9 @@ def main() -> None:
 
     if args.synthetic:
         img, calib = generate_synthetic_test_image()
-        work, _, detections = detect_pills(img, calib, use_watershed=True, min_area_px=args.min_area)
+        work, _, detections = detect_pills(
+            img, calib, thresh_mode="bgsub", bgsub_thresh=args.thresh, use_watershed=True, min_area_px=args.min_area
+        )
         vis = draw_detections(work, detections)
         SAMPLES_DIR.mkdir(parents=True, exist_ok=True)
         out_path = SAMPLES_DIR / "synthetic_test_result.png"
@@ -506,7 +623,9 @@ def main() -> None:
         img = cv2.imread(str(args.image))
         if img is None:
             raise FileNotFoundError(f"Could not read image: {args.image}")
-        work, _, detections = detect_pills(img, calib, min_area_px=args.min_area)
+        work, _, detections = detect_pills(
+            img, calib, thresh_mode="bgsub", bgsub_thresh=args.thresh, min_area_px=args.min_area
+        )
         vis = draw_detections(work, detections)
         print(f"Detected {len(detections)} objects in {args.image}:")
         for d in detections:
@@ -517,7 +636,7 @@ def main() -> None:
             cv2.destroyAllWindows()
         return
 
-    run_live(args.source, args.min_area, args.rotate, args.flash, args.droidcam_url)
+    run_live(args.source, args.min_area, args.rotate, args.flash, args.droidcam_url, args.thresh, args.roi)
 
 
 if __name__ == "__main__":

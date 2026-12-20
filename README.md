@@ -16,11 +16,11 @@ Programska oprema za magistrsko delo: kalibracija kamere, zaznavanje položaja $
 - [Vsi CLI parametri (stikala)](#vsi-cli-parametri-stikala) — vrstica 124
   - [`src/calibration/calibrate_camera.py`](#srccalibrationcalibrate_camerapy) — vrstica 126
   - [`src/vision/detect_pills.py`](#srcvisiondetect_pillspy) — vrstica 138
-- [Tipkovnične bližnjice v odprtem oknu](#tipkovnične-bližnjice-v-odprtem-oknu) — vrstica 152
-  - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 154
-  - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 162
-  - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 171
-- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 181
+- [Tipkovnične bližnjice v odprtem oknu](#tipkovnične-bližnjice-v-odprtem-oknu) — vrstica 154
+  - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 156
+  - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 165
+  - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 173
+- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 185
 
 ## Ciljna strojna oprema
 - **Kamera:** Daheng MER2-503-23GM-P (mono, 2448 × 2048, GigE PoE)
@@ -143,6 +143,8 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 | `--synthetic` | izklopljeno | Zažene sintetični samotest brez kamere |
 | `--no-gui` | izklopljeno | Brez prikaza okna (uporabno za skriptne/avtomatske teste) |
 | `--min-area FLOAT` | `200.0` | Minimalna površina objekta v pikslih (filtriranje drobnega šuma) |
+| `--thresh INT` | `28` | Kontrastni prag za `bgsub` (odštevanje ozadja) |
+| `--roi FLOAT` | `0.68` | Velikost sredinskega ROI okvira kot delež slike (`0.25–0.95`) |
 | `--rotate {0,90,180,270}` | `0` | Začetna rotacija slike v smeri urinega kazalca |
 | `--flash` | izklopljeno | Ob zagonu vklopi LED lučko na telefonu (ob izhodu jo samodejno izklopi) |
 | `--droidcam-url URL` | `http://127.0.0.1:4747` | Naslov DroidCam kontrolnega API-ja za upravljanje lučke |
@@ -156,6 +158,7 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 |---|---|
 | `f` | Vklop / izklop LED lučke (flash) na telefonu |
 | `u` | Preklop med surovo (popačeno) in kalibrirano (*undistorted*) sliko (ko obstaja `camera_calibration.npz`) |
+| `+` / `-` | Poveča / pomanjša sredinski ROI okvir (na črnem A4 papirju) |
 | `r` | Rotacija slike za 90° v smeri urinega kazalca |
 | `q` ali `ESC` | Izhod iz programa |
 
@@ -166,12 +169,13 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 | `c` | Izračun in shranjevanje kalibracije objektiva (`lens`, min. 6 zajemov) |
 | `z` | Ponastavi najvišjo vrednost fokusa (*Focus Peak*) v `preview` načinu |
 | `h` | Vklop / izklop rdeče oznake preosvetljenih pikslov (*clipping*) v `preview` načinu |
-| `+` / `-` | Poveča / pomanjša merilni okvir (ROI) na črnem A4 papirju v `preview` načinu |
 
 ### Samo v `detect_pills.py`
 | Tipka | Funkcija |
 |---|---|
-| `t` | Preklop praga segmentacije: **Otsu** ↔ **Adaptivni prag** |
+| `t` | Preklop metode segmentacije: **bgsub** → **adaptive** → **otsu** |
+| `[` / `]` | Zmanjša / poveča kontrastni prag za `bgsub` |
+| `o` | Vklop / izklop ROI okvira (samo črni papir ↔ cela slika) |
 | `w` | Vklop / izklop **Watershed** ločevanja dotikajočih se tablet |
 | `m` | Prikaz / skrivanje binarne maske zraven glavne slike |
 | `s` | Shrani trenutni posnetek (surovo + označeno sliko) v `data/samples/` |
