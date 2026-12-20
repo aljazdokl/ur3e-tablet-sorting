@@ -1,15 +1,20 @@
 """Camera lens & work-plane calibration using a 9x6 (20 mm) checkerboard.
 
 Usage:
+  0) List working camera indices:
+       python src/calibration/calibrate_camera.py --mode list
+
   1) Lens calibration (intrinsics + distortion):
-       python src/calibration/calibrate_camera.py --mode lens --camera 0
+       python src/calibration/calibrate_camera.py --mode lens --camera 1
+       python src/calibration/calibrate_camera.py --mode lens --camera http://192.168.1.50:4747/video
 
   2) Work-plane calibration (pixel -> mm homography on black A4 / tray):
-       python src/calibration/calibrate_camera.py --mode plane --camera 0
+       python src/calibration/calibrate_camera.py --mode plane --camera 1
+       python src/calibration/calibrate_camera.py --mode plane --camera http://192.168.1.50:4747/video
 
 Controls in preview window:
   SPACE : Capture frame (when checkerboard is detected)
-  c     : Run calibration & save (lens mode, need >= 8 captures)
+  c     : Run calibration & save (lens mode, need >= 6 captures)
   u     : Toggle undistorted preview (after lens calibration)
   q/ESC : Quit
 """
@@ -18,16 +23,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 
 import cv2
 import numpy as np
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.vision.camera import list_cameras, open_camera, rotate_frame
+
 DEFAULT_COLS = 9  # inner corners along width
 DEFAULT_ROWS = 6  # inner corners along height
 DEFAULT_SQUARE_MM = 20.0
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
 CALIB_DIR = PROJECT_ROOT / "data" / "calibration"
 
 
@@ -50,42 +61,14 @@ def find_corners(gray: np.ndarray, pattern_size: tuple[int, int]) -> tuple[bool,
     return True, refined
 
 
-def open_camera(camera_index: int, width: int | None = None, height: int | None = None) -> cv2.VideoCapture:
-    """Open webcam (DirectShow backend on Windows for fast startup with Iriun)."""
-    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        raise RuntimeError(
-            f"Cannot open camera index {camera_index}. "
-            "Make sure Iriun Webcam is running or try --camera 0 / --camera 1."
-        )
-    if width:
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-    if height:
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    return cap
-
-
-def list_cameras(max_index: int = 5) -> None:
-    """Probe camera indices and print which ones open."""
-    print("Scanning available cameras...")
-    for idx in range(max_index):
-        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
-        if cap.isOpened():
-            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            print(f"  Camera {idx}: available ({w}x{h})")
-            cap.release()
-
-
 def run_lens_calibration(
-    camera_index: int,
+    camera_source: str,
     cols: int,
     rows: int,
     square_mm: float,
     width: int | None,
     height: int | None,
+    rotate_deg: int = 0,
 ) -> None:
     """Interactive lens calibration capturing multiple views of the checkerboard."""
     CALIB_DIR.mkdir(parents=True, exist_ok=True)
@@ -98,16 +81,17 @@ def run_lens_calibration(
     dist_coeffs: np.ndarray | None = None
     show_undistorted = False
 
-    cap = open_camera(camera_index, width, height)
+    cap = open_camera(camera_source, width, height)
     print(f"Lens calibration started (pattern={cols}x{rows}, square={square_mm} mm).")
     print("Controls: SPACE = capture view (aim for 12-20 angles), c = calibrate & save, u = toggle undistort, q = quit")
 
     try:
         while True:
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None:
                 print("Failed to read frame from camera.")
                 break
+            frame = rotate_frame(frame, rotate_deg)
 
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             found, corners = find_corners(gray, pattern_size)
@@ -175,12 +159,13 @@ def run_lens_calibration(
 
 
 def run_plane_calibration(
-    camera_index: int,
+    camera_source: str,
     cols: int,
     rows: int,
     square_mm: float,
     width: int | None,
     height: int | None,
+    rotate_deg: int = 0,
 ) -> None:
     """Compute pixel-to-mm homography with the checkerboard lying flat on the work plane."""
     CALIB_DIR.mkdir(parents=True, exist_ok=True)
@@ -199,16 +184,17 @@ def run_plane_calibration(
     else:
         print("Warning: camera_calibration.npz not found. Proceeding without lens undistortion.")
 
-    cap = open_camera(camera_index, width, height)
+    cap = open_camera(camera_source, width, height)
     print(f"Work-plane calibration started (pattern={cols}x{rows}, square={square_mm} mm).")
     print("Place the checkerboard FLAT on the black A4 paper / tray, then press SPACE to save.")
 
     try:
         while True:
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None:
                 print("Failed to read frame from camera.")
                 break
+            frame = rotate_frame(frame, rotate_deg)
 
             if camera_matrix is not None and dist_coeffs is not None:
                 frame = cv2.undistort(frame, camera_matrix, dist_coeffs)
@@ -271,12 +257,18 @@ def run_plane_calibration(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Camera lens & work-plane calibration (9x6, 20 mm checkerboard).")
     parser.add_argument("--mode", choices=["lens", "plane", "list"], default="lens", help="Calibration mode")
-    parser.add_argument("--camera", type=int, default=0, help="Camera index (default: 0)")
+    parser.add_argument(
+        "--camera",
+        type=str,
+        default="0",
+        help="Camera index (e.g. 0, 1) OR DroidCam URL/IP (e.g. http://192.168.1.50:4747/video)",
+    )
     parser.add_argument("--cols", type=int, default=DEFAULT_COLS, help="Inner corners horizontally (default: 9)")
     parser.add_argument("--rows", type=int, default=DEFAULT_ROWS, help="Inner corners vertically (default: 6)")
     parser.add_argument("--square-mm", type=float, default=DEFAULT_SQUARE_MM, help="Square size in mm (default: 20.0)")
     parser.add_argument("--width", type=int, default=None, help="Optional capture width")
     parser.add_argument("--height", type=int, default=None, help="Optional capture height")
+    parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="Rotate camera frame clockwise")
     return parser.parse_args()
 
 
@@ -285,9 +277,9 @@ def main() -> None:
     if args.mode == "list":
         list_cameras()
     elif args.mode == "lens":
-        run_lens_calibration(args.camera, args.cols, args.rows, args.square_mm, args.width, args.height)
+        run_lens_calibration(args.camera, args.cols, args.rows, args.square_mm, args.width, args.height, args.rotate)
     elif args.mode == "plane":
-        run_plane_calibration(args.camera, args.cols, args.rows, args.square_mm, args.width, args.height)
+        run_plane_calibration(args.camera, args.cols, args.rows, args.square_mm, args.width, args.height, args.rotate)
 
 
 if __name__ == "__main__":

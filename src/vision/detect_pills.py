@@ -8,8 +8,9 @@ Implements the 5-step classical computer vision pipeline:
   5. Classification (tablet vs. capsule + optional mm conversion via homography)
 
 Usage:
-  Live webcam (Iriun Webcam):
-    python src/vision/detect_pills.py --camera 0
+  Live webcam (DroidCam virtual webcam OR Wi-Fi/USB IP stream):
+    python src/vision/detect_pills.py --camera 1
+    python src/vision/detect_pills.py --camera http://192.168.1.50:4747/video
 
   Static image:
     python src/vision/detect_pills.py --image data/samples/test.png
@@ -21,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -29,6 +31,11 @@ import cv2
 import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from src.vision.camera import open_camera, rotate_frame
+
 CALIB_DIR = PROJECT_ROOT / "data" / "calibration"
 SAMPLES_DIR = PROJECT_ROOT / "data" / "samples"
 
@@ -361,19 +368,15 @@ def generate_synthetic_test_image() -> tuple[np.ndarray, CalibrationData]:
     return img, calib
 
 
-def run_live(camera_index: int, min_area_px: float) -> None:
-    """Run real-time pill detection on a webcam (e.g. Iriun Webcam)."""
+def run_live(camera_source: str, min_area_px: float, rotate_deg: int = 0) -> None:
+    """Run real-time pill detection on a webcam index or DroidCam stream URL."""
     calib = load_calibration()
     print(
         f"Calibration loaded -> lens: {'YES' if calib.camera_matrix is not None else 'NO'}, "
         f"plane (mm): {'YES' if calib.homography_px_to_mm is not None else 'NO'}"
     )
 
-    cap = cv2.VideoCapture(camera_index, cv2.CAP_DSHOW)
-    if not cap.isOpened():
-        cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        raise RuntimeError(f"Cannot open camera {camera_index}. Start Iriun Webcam or try another --camera index.")
+    cap = open_camera(camera_source)
 
     use_adaptive = False
     use_watershed = True
@@ -384,8 +387,9 @@ def run_live(camera_index: int, min_area_px: float) -> None:
     try:
         while True:
             ret, frame = cap.read()
-            if not ret:
+            if not ret or frame is None:
                 break
+            frame = rotate_frame(frame, rotate_deg)
 
             work, mask, detections = detect_pills(
                 frame, calib, use_adaptive=use_adaptive, use_watershed=use_watershed, min_area_px=min_area_px
@@ -431,11 +435,17 @@ def run_live(camera_index: int, min_area_px: float) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Detect tablets and capsules (position, size, orientation).")
-    parser.add_argument("--camera", type=int, default=0, help="Webcam index (default: 0)")
+    parser.add_argument(
+        "--camera",
+        type=str,
+        default="0",
+        help="Camera index (e.g. 0, 1) OR DroidCam URL/IP (e.g. http://192.168.1.50:4747/video)",
+    )
     parser.add_argument("--image", type=Path, default=None, help="Run on a static image file instead of webcam")
     parser.add_argument("--synthetic", action="store_true", help="Run self-test on a synthetic test scene")
     parser.add_argument("--no-gui", action="store_true", help="Skip cv2.imshow (useful for headless tests)")
     parser.add_argument("--min-area", type=float, default=200.0, help="Minimum contour area in pixels")
+    parser.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="Rotate camera frame clockwise")
     return parser.parse_args()
 
 
@@ -478,7 +488,7 @@ def main() -> None:
             cv2.destroyAllWindows()
         return
 
-    run_live(args.camera, args.min_area)
+    run_live(args.camera, args.min_area, args.rotate)
 
 
 if __name__ == "__main__":
