@@ -38,7 +38,9 @@ from src.vision.camera import (
     DEFAULT_SOURCE,
     CameraStream,
     compute_focus_score,
+    hud_scale,
     is_green_driver_frame,
+    show_fitted,
 )
 
 DEFAULT_COLS = 9       # inner corners along width
@@ -95,10 +97,11 @@ def run_preview(source: str, rotate_deg: int) -> None:
                 draw_green_warning(display)
             else:
                 focus = compute_focus_score(frame)
-                hud = f"Source: {source} ({frame.shape[1]}x{frame.shape[0]}) | Focus score: {focus:.1f} | r:rotate  q:quit"
-                cv2.putText(display, hud, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
+                fs, ft = hud_scale(display)
+                hud = f"Source: {source} ({frame.shape[1]}x{frame.shape[0]}) | Focus: {focus:.1f} | r:rotate  q:quit"
+                cv2.putText(display, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 0), ft)
 
-            cv2.imshow("DroidCam Preview & Focus Meter", display)
+            show_fitted("DroidCam Preview & Focus Meter", display)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
@@ -141,9 +144,10 @@ def run_lens_calibration(source: str, cols: int, rows: int, square_mm: float, ro
                 found, corners = find_corners(gray, pattern_size)
                 focus = compute_focus_score(gray)
 
+                fs, ft = hud_scale(display)
                 if show_undistorted and camera_matrix is not None and dist_coeffs is not None:
                     display = cv2.undistort(display, camera_matrix, dist_coeffs)
-                    cv2.putText(display, "UNDISTORTED PREVIEW", (14, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 255), 2)
+                    cv2.putText(display, "UNDISTORTED PREVIEW", (20, int(95 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 255), ft)
                 elif found and corners is not None:
                     cv2.drawChessboardCorners(display, pattern_size, corners, found)
 
@@ -152,9 +156,9 @@ def run_lens_calibration(source: str, cols: int, rows: int, square_mm: float, ro
                     f"Focus: {focus:.0f} | SPACE:cap  c:save  r:rot  q:quit"
                 )
                 color = (0, 255, 0) if found else (0, 165, 255)
-                cv2.putText(display, status, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+                cv2.putText(display, status, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, color, ft)
 
-            cv2.imshow("Camera Lens Calibration", display)
+            show_fitted("Camera Lens Calibration", display)
             key = cv2.waitKey(1) & 0xFF
 
             if key in (ord("q"), 27):
@@ -248,10 +252,11 @@ def run_plane_calibration(source: str, cols: int, rows: int, square_mm: float, r
                 if found and corners is not None:
                     cv2.drawChessboardCorners(display, pattern_size, corners, found)
 
+                fs, ft = hud_scale(display)
                 status = f"Board: {'OK - press SPACE to save' if found else 'not found'} | r:rot  q:quit"
-                cv2.putText(display, status, (14, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0) if found else (0, 165, 255), 2)
+                cv2.putText(display, status, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 0) if found else (0, 165, 255), ft)
 
-            cv2.imshow("Work-Plane Calibration (px -> mm)", display)
+            show_fitted("Work-Plane Calibration (px -> mm)", display)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break

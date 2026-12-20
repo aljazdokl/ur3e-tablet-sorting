@@ -39,6 +39,30 @@ _DROIDCAM_ADB_PATHS = [
 ]
 
 
+_SHOWN_WINDOWS: dict[str, tuple[int, int]] = {}
+
+
+def show_fitted(window_name: str, img: np.ndarray, max_w: int = 1280, max_h: int = 820) -> None:
+    """Display an image in a resizable window sized to fit comfortably on a 1080p screen.
+
+    Full native resolution is still used for calibration/detection; only the display window is scaled.
+    """
+    h, w = img.shape[:2]
+    if _SHOWN_WINDOWS.get(window_name) != (w, h):
+        cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
+        scale = min(max_w / w, max_h / h, 1.0)
+        cv2.resizeWindow(window_name, max(1, int(w * scale)), max(1, int(h * scale)))
+        _SHOWN_WINDOWS[window_name] = (w, h)
+    cv2.imshow(window_name, img)
+
+
+def hud_scale(frame: np.ndarray) -> tuple[float, int]:
+    """Return readable OpenCV font scale and thickness proportional to frame height."""
+    s = max(0.6, frame.shape[0] / 720.0 * 0.65)
+    t = max(2, int(round(frame.shape[0] / 720.0 * 2)))
+    return s, t
+
+
 def rotate_frame(frame: np.ndarray, rotate_deg: int = 0) -> np.ndarray:
     """Rotate a BGR frame clockwise by 0, 90, 180, or 270 degrees."""
     code = _ROTATE_CODES.get(rotate_deg % 360)

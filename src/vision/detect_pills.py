@@ -39,7 +39,9 @@ from src.vision.camera import (
     DEFAULT_SOURCE,
     CameraStream,
     compute_focus_score,
+    hud_scale,
     is_green_driver_frame,
+    show_fitted,
 )
 
 CALIB_DIR = PROJECT_ROOT / "data" / "calibration"
@@ -288,17 +290,23 @@ def detect_pills(
 
 def draw_detections(frame: np.ndarray, detections: list[DetectedObject]) -> np.ndarray:
     vis = frame.copy() if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+    k = max(1.0, vis.shape[0] / 720.0)
+    line_t = max(2, int(round(2 * k)))
+    font_s = 0.45 * k
+    sub_s = 0.42 * k
+    font_t = max(1, int(round(1.2 * k)))
+
     for obj in detections:
         color = (0, 220, 0) if obj.kind == "tablet" else (255, 160, 0)
-        cv2.drawContours(vis, [obj.contour], -1, color, 2)
+        cv2.drawContours(vis, [obj.contour], -1, color, line_t)
         cx, cy = int(round(obj.cx_px)), int(round(obj.cy_px))
-        cv2.circle(vis, (cx, cy), 4, (0, 0, 255), -1)
+        cv2.circle(vis, (cx, cy), max(4, int(round(4 * k))), (0, 0, 255), -1)
 
         if obj.kind == "capsule":
             rad = np.deg2rad(obj.angle_deg)
             half = obj.length_px * 0.45
             dx, dy = int(round(np.cos(rad) * half)), int(round(np.sin(rad) * half))
-            cv2.line(vis, (cx - dx, cy - dy), (cx + dx, cy + dy), (0, 255, 255), 2)
+            cv2.line(vis, (cx - dx, cy - dy), (cx + dx, cy + dy), (0, 255, 255), line_t)
 
         if obj.x_mm is not None and obj.length_mm is not None and obj.width_mm is not None:
             label = f"#{obj.obj_id} {obj.kind[0].upper()} ({obj.x_mm:.1f},{obj.y_mm:.1f})mm"
@@ -311,8 +319,9 @@ def draw_detections(frame: np.ndarray, detections: list[DetectedObject]) -> np.n
                 f" {obj.angle_deg:.0f}deg" if obj.kind == "capsule" else ""
             )
 
-        cv2.putText(vis, label, (cx - 45, cy - 12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
-        cv2.putText(vis, sub, (cx - 45, cy + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (230, 230, 230), 1, cv2.LINE_AA)
+        off_x = int(round(45 * k))
+        cv2.putText(vis, label, (cx - off_x, cy - int(round(12 * k))), cv2.FONT_HERSHEY_SIMPLEX, font_s, color, font_t, cv2.LINE_AA)
+        cv2.putText(vis, sub, (cx - off_x, cy + int(round(18 * k))), cv2.FONT_HERSHEY_SIMPLEX, sub_s, (230, 230, 230), font_t, cv2.LINE_AA)
     return vis
 
 
@@ -377,14 +386,15 @@ def run_live(source: str, min_area_px: float, rotate_deg: int) -> None:
                 focus = compute_focus_score(work)
                 tablets = sum(1 for d in detections if d.kind == "tablet")
                 capsules = sum(1 for d in detections if d.kind == "capsule")
+                fs, ft = hud_scale(vis)
                 hud = (
                     f"Tablets: {tablets} | Capsules: {capsules} | Focus: {focus:.0f} | "
                     f"Thresh: {'Adaptive' if use_adaptive else 'Otsu'} | WS: {'ON' if use_watershed else 'OFF'}"
                 )
-                cv2.putText(vis, hud, (12, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (0, 255, 255), 2)
+                cv2.putText(vis, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 255), ft)
 
             display = np.hstack([vis, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)]) if show_mask else vis
-            cv2.imshow("Pill & Capsule Detection", display)
+            show_fitted("Pill & Capsule Detection", display, max_w=1600 if show_mask else 1280, max_h=820)
 
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
@@ -441,7 +451,7 @@ def main() -> None:
                 f"| size={d.length_mm:5.2f}x{d.width_mm:5.2f} mm | angle={d.angle_deg:6.1f} deg"
             )
         if not args.no_gui:
-            cv2.imshow("Synthetic Test Result", vis)
+            show_fitted("Synthetic Test Result", vis)
             cv2.waitKey(0)
             cv2.destroyAllWindows()
         return
@@ -457,7 +467,7 @@ def main() -> None:
         for d in detections:
             print(f"  #{d.obj_id}: {d.size_class} | px=({d.cx_px:.1f}, {d.cy_px:.1f}) | angle={d.angle_deg:.1f} deg")
         if not args.no_gui:
-            cv2.imshow("Pill Detection", vis)
+            show_fitted("Pill Detection", vis)
             cv2.waitKey(0)
             cv2.destroyAllWindows()
         return
