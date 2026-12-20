@@ -3,23 +3,24 @@
 Programska oprema za magistrsko delo: kalibracija kamere, zaznavanje položaja $(X, Y)$, dimenzij $(L, W)$ in orientacije ($\theta$) tablet ter kapsul na podlagi strojnega vida ter komunikacija z robotom Universal Robots UR3e.
 
 ## Kazalo vsebine
-- [Ciljna strojna oprema](#ciljna-strojna-oprema) — vrstica 24
-- [Struktura projekta](#struktura-projekta) — vrstica 32
-- [Namestitev (prvi zagon)](#namestitev-prvi-zagon) — vrstica 51
-- [Delovni potek z DroidCam Client (USB)](#delovni-potek-z-droidcam-client-usb) — vrstica 71
-  - [1. Predogled slike in nastavitev ročnega fokusa](#1-predogled-slike-in-nastavitev-ročnega-fokusa) — vrstica 75
-  - [2. Kalibracija objektiva (odprava popačenja leče)](#2-kalibracija-objektiva-odprava-popačenja-leče) — vrstica 85
-  - [3. Kalibracija delovne ravnine (pretvorba pikslov v milimetre)](#3-kalibracija-delovne-ravnine-pretvorba-pikslov-v-milimetre) — vrstica 91
-  - [4. Detekcija tablet in kapsul v živo](#4-detekcija-tablet-in-kapsul-v-živo) — vrstica 97
-  - [5. Testiranje brez kamere (slika ali sintetični test)](#5-testiranje-brez-kamere-slika-ali-sintetični-test) — vrstica 103
-- [Vsi CLI parametri (stikala)](#vsi-cli-parametri-stikala) — vrstica 116
-  - [`src/calibration/calibrate_camera.py`](#srccalibrationcalibrate_camerapy) — vrstica 118
-  - [`src/vision/detect_pills.py`](#srcvisiondetect_pillspy) — vrstica 130
-- [Tipkovnične bližnjice v odprtem oknu](#tipkovnične-bližnjice-v-odprtem-oknu) — vrstica 144
-  - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 146
-  - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 153
-  - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 160
-- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 170
+- [Ciljna strojna oprema](#ciljna-strojna-oprema) — vrstica 25
+- [Struktura projekta](#struktura-projekta) — vrstica 33
+- [Namestitev (prvi zagon)](#namestitev-prvi-zagon) — vrstica 52
+- [Delovni potek z DroidCam Client (USB)](#delovni-potek-z-droidcam-client-usb) — vrstica 72
+  - [0. Nastavitev parametrov kamere na telefonu (obvezno pred kalibracijo)](#0-nastavitev-parametrov-kamere-na-telefonu-obvezno-pred-kalibracijo) — vrstica 76
+  - [1. Predogled slike in nastavitev ročnega fokusa](#1-predogled-slike-in-nastavitev-ročnega-fokusa) — vrstica 83
+  - [2. Kalibracija objektiva (odprava popačenja leče)](#2-kalibracija-objektiva-odprava-popačenja-leče) — vrstica 93
+  - [3. Kalibracija delovne ravnine (pretvorba pikslov v milimetre)](#3-kalibracija-delovne-ravnine-pretvorba-pikslov-v-milimetre) — vrstica 99
+  - [4. Detekcija tablet in kapsul v živo](#4-detekcija-tablet-in-kapsul-v-živo) — vrstica 105
+  - [5. Testiranje brez kamere (slika ali sintetični test)](#5-testiranje-brez-kamere-slika-ali-sintetični-test) — vrstica 111
+- [Vsi CLI parametri (stikala)](#vsi-cli-parametri-stikala) — vrstica 124
+  - [`src/calibration/calibrate_camera.py`](#srccalibrationcalibrate_camerapy) — vrstica 126
+  - [`src/vision/detect_pills.py`](#srcvisiondetect_pillspy) — vrstica 138
+- [Tipkovnične bližnjice v odprtem oknu](#tipkovnične-bližnjice-v-odprtem-oknu) — vrstica 152
+  - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 154
+  - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 161
+  - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 168
+- [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 178
 
 ## Ciljna strojna oprema
 - **Kamera:** Daheng MER2-503-23GM-P (mono, 2448 × 2048, GigE PoE)
@@ -70,7 +71,14 @@ python -m venv .venv
 
 ## Delovni potek z DroidCam Client (USB)
 
-Pred zagonom odpri **DroidCam Client** na PC in poveži telefon prek USB (tako lahko v DroidCam Client sproti nastavljaš **ročni fokus**). Privzeti vir v vseh skriptah je `--source "DroidCam Video"`.
+Pred zagonom odpri **DroidCam Client** na PC in poveži telefon prek USB. Privzeti vir v vseh skriptah je `--source "DroidCam Video"`.
+
+### 0. Nastavitev parametrov kamere na telefonu (obvezno pred kalibracijo)
+Ker DroidCam blokira spreminjanje fokusa/ekspozicije iz Pythona (`HTTP 550 Restricted`), nastavi te parametre **neposredno na telefonu v aplikaciji DroidCam** (pri pritrjenem telefonu nad črnim A4 papirjem):
+- **Izbira leče:** izberi **glavno zadnjo kamero** (`0 - Back`, ne ultraširokokotne) — pred povezavo v DroidCam Clientu, da se izogneš velikemu popačenju robov.
+- **Fokus → Manual (zaklenjen):** nastavi ročni fokus na ravnino papirja (pomagaj si z *Focus score* v koraku 1) in ga **ne spreminjaj več** med kalibracijo objektiva, ravnine in meritvami tablet (avtofokus spremeni goriščno razdaljo in pokvari kalibracijo v mm).
+- **Exposure → Manual / Exposure Lock:** nastavi fiksno ekspozicijo tako, da je črni papir temen, bele tablete pa jasne in ne preosvetljene (*blooming* navidezno poveča premer tablet).
+- **White Balance → Manual / Lock:** zakleni ravnovesje beline (npr. ~5500 K za flash), da svetlost sivinske slike ne niha med meritvami.
 
 ### 1. Predogled slike in nastavitev ročnega fokusa
 Odpre sliko v živo z merilnikom ostrine (*Focus score* — višja vrednost = ostrejša slika):
