@@ -119,9 +119,13 @@ def classify_size_mm(kind: str, length_mm: float, width_mm: float) -> str:
     return f"capsule ({length_mm:.1f}x{width_mm:.1f}mm)"
 
 
-def preprocess(frame: np.ndarray, calib: CalibrationData, blur_ksize: int = 5) -> tuple[np.ndarray, np.ndarray]:
-    """Step 1: Fast undistort (if calibrated), convert to grayscale, and apply Gaussian blur."""
-    if calib.undistorter is not None:
+def preprocess(
+    frame: np.ndarray, calib: CalibrationData, blur_ksize: int = 5, use_undistort: bool = True
+) -> tuple[np.ndarray, np.ndarray]:
+    """Step 1: Fast undistort (if calibrated & enabled), convert to grayscale, and apply Gaussian blur."""
+    if not use_undistort:
+        work = frame
+    elif calib.undistorter is not None:
         work = calib.undistorter.apply(frame)
     elif calib.camera_matrix is not None and calib.dist_coeffs is not None:
         calib.undistorter = FastUndistorter(calib.camera_matrix, calib.dist_coeffs)
@@ -285,8 +289,9 @@ def detect_pills(
     use_adaptive: bool = False,
     use_watershed: bool = True,
     min_area_px: float = 200.0,
+    use_undistort: bool = True,
 ) -> tuple[np.ndarray, np.ndarray, list[DetectedObject]]:
-    work, blurred = preprocess(frame, calib)
+    work, blurred = preprocess(frame, calib, use_undistort=use_undistort)
     mask = segment(blurred, use_adaptive=use_adaptive)
     if use_watershed:
         contours = separate_touching_objects(work, mask)
@@ -359,8 +364,10 @@ def run_live(source: str, min_area_px: float, rotate_deg: int, flash: bool, cont
         f"Calibration loaded -> lens: {'YES' if calib.camera_matrix is not None else 'NO'}, "
         f"plane (mm): {'YES' if calib.homography_px_to_mm is not None else 'NO'}"
     )
-    print("Controls: f=flash | t=Otsu/Adaptive | w=Watershed | m=mask | r=rotate 90 | s=save snapshot | q=quit")
+    print("Controls: f=flash | u=undistort | t=Otsu/Adaptive | w=Watershed | m=mask | r=rotate 90 | s=save | q=quit")
 
+    has_lens = calib.camera_matrix is not None
+    use_undistort = has_lens
     use_adaptive = False
     use_watershed = True
     show_mask = False
@@ -394,18 +401,25 @@ def run_live(source: str, min_area_px: float, rotate_deg: int, flash: bool, cont
                     work = frame
                 else:
                     work, mask, detections = detect_pills(
-                        frame, calib, use_adaptive=use_adaptive, use_watershed=use_watershed, min_area_px=min_area_px
+                        frame,
+                        calib,
+                        use_adaptive=use_adaptive,
+                        use_watershed=use_watershed,
+                        min_area_px=min_area_px,
+                        use_undistort=use_undistort,
                     )
                     vis = draw_detections(work, detections)
                     focus = compute_focus_score(work)
                     tablets = sum(1 for d in detections if d.kind == "tablet")
                     capsules = sum(1 for d in detections if d.kind == "capsule")
                     fs, ft = hud_scale(vis)
+                    undist_str = f"Undist:{'ON' if use_undistort else 'OFF'}" if has_lens else "Undist:N/A"
                     hud = (
                         f"Tablets: {tablets} | Capsules: {capsules} | Focus: {focus:.0f} | "
-                        f"Thresh: {'Adaptive' if use_adaptive else 'Otsu'} | WS: {'ON' if use_watershed else 'OFF'} | f:flash"
+                        f"{undist_str} | Thresh: {'Adaptive' if use_adaptive else 'Otsu'} | "
+                        f"WS: {'ON' if use_watershed else 'OFF'} | f:flash u:undist"
                     )
-                    cv2.putText(vis, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 255), ft)
+                    cv2.putText(vis, hud, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs * 0.85, (0, 255, 255), ft)
 
                 display = np.hstack([vis, cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)]) if show_mask else vis
                 show_fitted("Pill & Capsule Detection", display, max_w=1600 if show_mask else 1280, max_h=820)
@@ -416,6 +430,11 @@ def run_live(source: str, min_area_px: float, rotate_deg: int, flash: bool, cont
                 elif key == ord("f"):
                     if toggle_droidcam_flash(control_url):
                         flash_on = not flash_on
+                elif key == ord("u"):
+                    if has_lens:
+                        use_undistort = not use_undistort
+                    else:
+                        print("No camera_calibration.npz loaded — run '--mode lens' first.")
                 elif key == ord("t"):
                     use_adaptive = not use_adaptive
                 elif key == ord("w"):

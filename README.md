@@ -18,7 +18,7 @@ Programska oprema za magistrsko delo: kalibracija kamere, zaznavanje položaja $
   - [`src/vision/detect_pills.py`](#srcvisiondetect_pillspy) — vrstica 138
 - [Tipkovnične bližnjice v odprtem oknu](#tipkovnične-bližnjice-v-odprtem-oknu) — vrstica 152
   - [Skupne bližnjice (`calibrate_camera.py` in `detect_pills.py`)](#skupne-bližnjice-calibrate_camerapy-in-detect_pillspy) — vrstica 154
-  - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 161
+  - [Samo v `calibrate_camera.py`](#samo-v-calibrate_camerapy) — vrstica 162
   - [Samo v `detect_pills.py`](#samo-v-detect_pillspy) — vrstica 171
 - [Pogoste težave (DroidCam)](#pogoste-težave-droidcam) — vrstica 181
 
@@ -155,6 +155,7 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 | Tipka | Funkcija |
 |---|---|
 | `f` | Vklop / izklop LED lučke (flash) na telefonu |
+| `u` | Preklop med surovo (popačeno) in kalibrirano (*undistorted*) sliko (ko obstaja `camera_calibration.npz`) |
 | `r` | Rotacija slike za 90° v smeri urinega kazalca |
 | `q` ali `ESC` | Izhod iz programa |
 
@@ -163,7 +164,6 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 |---|---|
 | `SPACE` | Zajem trenutnega pogleda šahovnice (`lens` / `plane`) |
 | `c` | Izračun in shranjevanje kalibracije objektiva (`lens`, min. 6 zajemov) |
-| `u` | Preklop med popravljenim (*UNDISTORTED*) in surovim (*DISTORTED / RAW*) pogledom (`preview`, `lens`, `plane` po shranjeni kalibraciji) |
 | `z` | Ponastavi najvišjo vrednost fokusa (*Focus Peak*) v `preview` načinu |
 | `h` | Vklop / izklop rdeče oznake preosvetljenih pikslov (*clipping*) v `preview` načinu |
 | `+` / `-` | Poveča / pomanjša merilni okvir (ROI) na črnem A4 papirju v `preview` načinu |

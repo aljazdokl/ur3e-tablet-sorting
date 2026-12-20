@@ -102,33 +102,28 @@ def draw_green_warning(img: np.ndarray) -> None:
         cv2.putText(img, text, (35, h // 2 - 35 + i * 35), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (0, 220, 255), 2)
 
 
-def load_saved_lens_calibration() -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Load saved camera_calibration.npz if available."""
-    lens_npz = CALIB_DIR / "camera_calibration.npz"
-    if not lens_npz.exists():
-        return None, None
-    data = np.load(lens_npz)
-    return data["camera_matrix"], data["dist_coeffs"]
-
-
 def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> None:
     """Live DroidCam preview with MF (focus peak), EV (exposure/clipping), and WB (RGB balance) checks."""
     print("Preview started. Place black A4 paper + pills/checkerboard inside the cyan ROI box.")
-    print("Controls: f=flash | u=undistort toggle | z=reset focus peak | h=red overexposure mask | +/-=resize ROI | r=rotate | q=quit")
+    print("Controls: f=flash | u=undistort | z=reset focus peak | h=red clip mask | +/-=resize ROI | r=rotate | q=quit")
     flash_on = False
     if flash:
         flash_on = toggle_droidcam_flash(control_url)
 
-    camera_matrix, dist_coeffs = load_saved_lens_calibration()
-    undistorter = FastUndistorter(camera_matrix, dist_coeffs)
-    has_calib = camera_matrix is not None and dist_coeffs is not None
-    show_undistorted = False
-    if has_calib:
-        print("Loaded saved lens calibration (press 'u' to toggle UNDISTORTED vs DISTORTED view).")
+    # Load saved lens calibration if available so 'u' can toggle distorted <-> undistorted live
+    lens_npz = CALIB_DIR / "camera_calibration.npz"
+    has_lens_calib = False
+    undistorter = FastUndistorter(None, None)
+    if lens_npz.exists():
+        data = np.load(lens_npz)
+        undistorter.update(data["camera_matrix"], data["dist_coeffs"])
+        has_lens_calib = True
+        print(f"Loaded lens calibration from {lens_npz} (press 'u' to toggle undistorted view).")
 
     roi_frac = 0.50
     focus_peak = 0.0
     show_clip_mask = False
+    show_undistorted = False
 
     try:
         with CameraStream(source, rotate_deg=rotate_deg) as cam:
@@ -138,7 +133,7 @@ def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> 
                     print("Stream ended.")
                     break
 
-                if show_undistorted and has_calib:
+                if show_undistorted and has_lens_calib:
                     frame = undistorter.apply(frame)
 
                 display = frame.copy()
@@ -191,12 +186,12 @@ def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> 
                         if m.wb_rgb is not None
                         else "put white pill/board in ROI"
                     )
-
-                    view_tag = (
-                        f"View: {'UNDISTORTED' if show_undistorted else 'DISTORTED (RAW)'} [u:toggle] | "
-                        if has_calib
-                        else ""
+                    undist_tag = (
+                        f"Undist:{'ON' if show_undistorted else 'OFF'} [u]"
+                        if has_lens_calib
+                        else "Undist:N/A"
                     )
+
                     rows_hud = [
                         (
                             f"MF (Focus): {m.focus_score:.0f} / Peak: {focus_peak:.0f} ({peak_pct:.0f}%)  "
@@ -209,11 +204,11 @@ def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> 
                             ev_color,
                         ),
                         (
-                            f"WB (White Bal): {m.wb_status} ({wb_vals})",
+                            f"WB (White Bal): {m.wb_status} ({wb_vals})  |  {undist_tag}",
                             wb_color,
                         ),
                         (
-                            f"{view_tag}{source} ({frame.shape[1]}x{frame.shape[0]}) | f:flash  z:peak  h:clip  +/-:ROI  r:rot  q:quit",
+                            f"{source} ({frame.shape[1]}x{frame.shape[0]}) | f:flash  u:undist  z:peak  h:clip  +/-:ROI  r:rot  q:quit",
                             (220, 220, 220),
                         ),
                     ]
@@ -238,6 +233,12 @@ def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> 
                 elif key == ord("r"):
                     cam.rotate_deg = (cam.rotate_deg + 90) % 360
                     focus_peak = 0.0
+                elif key == ord("u"):
+                    if has_lens_calib:
+                        show_undistorted = not show_undistorted
+                        focus_peak = 0.0
+                    else:
+                        print("No camera_calibration.npz found yet — run '--mode lens' first.")
                 elif key == ord("z"):
                     focus_peak = 0.0
                 elif key == ord("h"):
@@ -251,9 +252,6 @@ def run_preview(source: str, rotate_deg: int, flash: bool, control_url: str) -> 
                 elif key == ord("f"):
                     if toggle_droidcam_flash(control_url):
                         flash_on = not flash_on
-                elif key == ord("u") and has_calib:
-                    show_undistorted = not show_undistorted
-                    focus_peak = 0.0
     finally:
         if flash_on:
             toggle_droidcam_flash(control_url)
@@ -270,14 +268,13 @@ def run_lens_calibration(
 
     obj_points: list[np.ndarray] = []
     img_points: list[np.ndarray] = []
-    camera_matrix, dist_coeffs = load_saved_lens_calibration()
-    undistorter = FastUndistorter(camera_matrix, dist_coeffs)
+    camera_matrix: np.ndarray | None = None
+    dist_coeffs: np.ndarray | None = None
+    undistorter = FastUndistorter(None, None)
     show_undistorted = False
-    if camera_matrix is not None:
-        print("Loaded existing lens calibration (press 'u' anytime to compare UNDISTORTED vs DISTORTED).")
 
     print(f"Lens calibration started (pattern={cols}x{rows}, square={square_mm} mm).")
-    print("Controls: SPACE = capture (12-15 views), c = calibrate & save, u = toggle undistorted/distorted, f = flash, r = rotate, q = quit")
+    print("Controls: SPACE = capture (12-15 views), c = calibrate & save, u = undistort, f = flash, r = rotate, q = quit")
 
     flash_on = False
     if flash:
@@ -306,33 +303,14 @@ def run_lens_calibration(
                     fs, ft = hud_scale(display)
                     if show_undistorted and camera_matrix is not None and dist_coeffs is not None:
                         display = undistorter.apply(display)
-                        cv2.putText(
-                            display,
-                            "VIEW: UNDISTORTED  (press 'u' for raw distorted)",
-                            (20, int(95 * fs)),
-                            cv2.FONT_HERSHEY_SIMPLEX,
-                            fs,
-                            (0, 255, 255),
-                            ft,
-                        )
-                    else:
-                        if found and corners is not None:
-                            cv2.drawChessboardCorners(display, pattern_size, corners, found)
-                        if camera_matrix is not None:
-                            cv2.putText(
-                                display,
-                                "VIEW: DISTORTED / RAW  (press 'u' for undistorted)",
-                                (20, int(95 * fs)),
-                                cv2.FONT_HERSHEY_SIMPLEX,
-                                fs,
-                                (200, 200, 200),
-                                ft,
-                            )
+                        cv2.putText(display, "UNDISTORTED PREVIEW", (20, int(95 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 255), ft)
+                    elif found and corners is not None:
+                        cv2.drawChessboardCorners(display, pattern_size, corners, found)
 
-                    u_hint = "  u:undist/raw" if camera_matrix is not None else ""
+                    undist_hint = f"  u:undist({'ON' if show_undistorted else 'OFF'})" if camera_matrix is not None else ""
                     status = (
                         f"Captures: {len(obj_points)} | Board: {'OK' if found else 'not found'} | "
-                        f"Focus: {focus:.0f} | SPACE:cap  c:save{u_hint}  f:flash  r:rot  q:quit"
+                        f"Focus: {focus:.0f} | SPACE:cap  c:save{undist_hint}  f:flash  r:rot  q:quit"
                     )
                     color = (0, 255, 0) if found else (0, 165, 255)
                     cv2.putText(display, status, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, color, ft)
@@ -347,9 +325,6 @@ def run_lens_calibration(
                 elif key == ord("f"):
                     if toggle_droidcam_flash(control_url):
                         flash_on = not flash_on
-                elif key == ord("u") and has_calib:
-                    show_undistorted = not show_undistorted
-                    focus_peak = 0.0
                 elif key == ord(" ") and found and corners is not None:
                     obj_points.append(objp.copy())
                     img_points.append(corners)
@@ -407,16 +382,19 @@ def run_plane_calibration(
     pattern_size = (cols, rows)
     world_xy = build_object_points(cols, rows, square_mm)[:, :2]
 
-    camera_matrix, dist_coeffs = load_saved_lens_calibration()
-    has_calib = camera_matrix is not None and dist_coeffs is not None
-    if has_calib:
-        print(f"Loaded lens calibration from {CALIB_DIR / 'camera_calibration.npz'}")
+    lens_npz = CALIB_DIR / "camera_calibration.npz"
+    camera_matrix = None
+    dist_coeffs = None
+    if lens_npz.exists():
+        data = np.load(lens_npz)
+        camera_matrix = data["camera_matrix"]
+        dist_coeffs = data["dist_coeffs"]
+        print(f"Loaded lens calibration from {lens_npz}")
     else:
         print("Note: camera_calibration.npz not found — calibrating work-plane without lens undistortion.")
     undistorter = FastUndistorter(camera_matrix, dist_coeffs)
-    show_undistorted = has_calib
 
-    print("Place the 9x6 (20 mm) checkerboard FLAT on your black A4 paper, then press SPACE to save (u = undistort toggle, f = flash).")
+    print("Place the 9x6 (20 mm) checkerboard FLAT on your black A4 paper, then press SPACE to save (f = flash).")
 
     flash_on = False
     if flash:
@@ -430,8 +408,7 @@ def run_plane_calibration(
                     print("Failed to read frame.")
                     break
 
-                if show_undistorted and has_calib:
-                    frame = undistorter.apply(frame)
+                frame = undistorter.apply(frame)
 
                 display = frame.copy()
                 found = False
@@ -446,8 +423,7 @@ def run_plane_calibration(
                         cv2.drawChessboardCorners(display, pattern_size, corners, found)
 
                     fs, ft = hud_scale(display)
-                    view_lbl = f"View: {'UNDIST' if show_undistorted else 'RAW'} (u) | " if has_calib else ""
-                    status = f"{view_lbl}Board: {'OK - press SPACE to save' if found else 'not found'} | f:flash  r:rot  q:quit"
+                    status = f"Board: {'OK - press SPACE to save' if found else 'not found'} | f:flash  r:rot  q:quit"
                     cv2.putText(display, status, (20, int(45 * fs)), cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 255, 0) if found else (0, 165, 255), ft)
 
                 show_fitted("Work-Plane Calibration (px -> mm)", display)
@@ -456,14 +432,9 @@ def run_plane_calibration(
                     break
                 elif key == ord("r"):
                     cam.rotate_deg = (cam.rotate_deg + 90) % 360
-                elif key == ord("u") and has_calib:
-                    show_undistorted = not show_undistorted
                 elif key == ord("f"):
                     if toggle_droidcam_flash(control_url):
                         flash_on = not flash_on
-                elif key == ord("u") and has_calib:
-                    show_undistorted = not show_undistorted
-                    focus_peak = 0.0
                 elif key == ord(" ") and found and corners is not None:
                     img_xy = corners.reshape(-1, 2)
                     H, _ = cv2.findHomography(img_xy, world_xy, cv2.RANSAC, 3.0)
