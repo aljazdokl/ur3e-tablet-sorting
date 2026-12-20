@@ -163,7 +163,7 @@ Sintetični test (generira testno sceno s tabletami in kapsulami ter preveri nat
 |---|---|
 | `SPACE` | Zajem trenutnega pogleda šahovnice (`lens` / `plane`) |
 | `c` | Izračun in shranjevanje kalibracije objektiva (`lens`, min. 6 zajemov) |
-| `u` | Preklop predogleda odpravljenega popačenja (*undistorted*, po kalibraciji) |
+| `u` | Preklop med popravljenim (*UNDISTORTED*) in surovim (*DISTORTED / RAW*) pogledom (`preview`, `lens`, `plane` po shranjeni kalibraciji) |
 | `z` | Ponastavi najvišjo vrednost fokusa (*Focus Peak*) v `preview` načinu |
 | `h` | Vklop / izklop rdeče oznake preosvetljenih pikslov (*clipping*) v `preview` načinu |
 | `+` / `-` | Poveča / pomanjša merilni okvir (ROI) na črnem A4 papirju v `preview` načinu |
